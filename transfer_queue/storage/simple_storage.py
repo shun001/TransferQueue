@@ -40,6 +40,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -62,6 +63,7 @@ from transfer_queue.storage.payload_transfer import (
     RequestHeader,
     StorageRejected,
     ZmqPayloadTransfer,
+    create_payload_transfer,
 )
 from transfer_queue.storage.payload_transfer.bootstrap_rpc import PayloadBootstrapServer
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER as KEY_NOT_FOUND_MARKER
@@ -913,6 +915,20 @@ def _is_storage_unit_error(exc: Exception) -> bool:
     return not (isinstance(exc, StorageRejected) and exc.missing_key)
 
 
+def _snapshot_payload(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    if isinstance(value, np.ndarray) and not value.dtype.hasobject:
+        return value.copy()
+    if isinstance(value, dict):
+        return {key: _snapshot_payload(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot_payload(item) for item in value]
+    if type(value) is tuple:
+        return tuple(_snapshot_payload(item) for item in value)
+    return deepcopy(value)
+
+
 @ray.remote(num_cpus=1)
 class SimpleStorageUnit:
     """A storage unit that provides distributed data storage functionality.
@@ -990,13 +1006,17 @@ class SimpleStorageUnit:
         self._metrics: TQMetricsExporter | None = None
         self._perf_monitor = IntervalPerfMonitor(caller_name=self.storage_unit_id)
 
+        self.payload_transfer = create_payload_transfer(config, owner_id=self.storage_unit_id)
         self._payload_bootstrap = payload_bootstrap
-        self.payload_transfer = ZmqPayloadTransfer(owner_id=self.storage_unit_id)
+        snapshot_get = config.get("payload_backend", "zmq") == "nixl"
+        if snapshot_get:
+            self._payload_bootstrap = PayloadBootstrapServer(self.payload_transfer.submit_bootstrap)
+            self.payload_transfer.on_session_retired = self._payload_bootstrap.retire
         self._init_zmq_socket()
         self.payload_peer_info = self.payload_transfer.listen(
             address=self.zmq_server_info,
             # The finalizer retains the transfer, so its handler must not retain this unit.
-            handle=partial(type(self)._handle_payload, weakref.proxy(self)),
+            handle=partial(type(self)._handle_payload, weakref.proxy(self), snapshot_get=snapshot_get),
         )
         self._start_process_put_get()
 
@@ -1191,7 +1211,9 @@ class SimpleStorageUnit:
             return self._perf_monitor.measure(op_type=op_type)
         return self._metrics.measure(op_type=op_type, count_error=_is_storage_unit_error)
 
-    def _handle_payload(self, header: RequestHeader, data: dict[str, Any] | None) -> PayloadReply:
+    def _handle_payload(
+        self, header: RequestHeader, data: dict[str, Any] | None, *, snapshot_get: bool = False
+    ) -> PayloadReply:
         """Apply storage semantics and observability; parsers run outside ``_storage_lock``."""
         operation = header.operation
         params = header.params
@@ -1205,6 +1227,8 @@ class SimpleStorageUnit:
                     fields = params["fields"]
                     with self._storage_lock:
                         result = self.storage_data.get_data(fields, indexes)
+                        if snapshot_get:
+                            result = _snapshot_payload(result)
                     if (parser := params.get("data_parser")) is not None:
                         result = _apply_data_parser(result, parser, params.get("parser_args"))
                     return PayloadReply(payload=result)
@@ -1632,8 +1656,12 @@ class SimpleStorageUnit:
         # Leave it running until the transport has drained its callbacks.
         if payload_bootstrap is not None:
             payload_bootstrap.shutdown()
+        payload_error = None
         if payload_transfer is not None:
-            payload_transfer.shutdown()
+            try:
+                payload_transfer.shutdown()
+            except Exception as exc:
+                payload_error = exc
         shutdown_event.set()
 
         # Before the ZMQ teardown: the probe runs on its own timer and would outlive the unit.
@@ -1653,6 +1681,8 @@ class SimpleStorageUnit:
             except Exception as e:
                 logger.warning(f"Error closing storage data on shutdown: {e}")
 
+        if payload_error is not None:
+            raise payload_error
         logger.info("SimpleStorageUnit resources shutdown complete.")
 
     def start_metrics(self, port: int = 0) -> str:

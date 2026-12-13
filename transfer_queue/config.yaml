@@ -22,6 +22,8 @@ backend:
 
   # SimpleStorage: ZMQ-based in-memory storage for out-of-the-box usage
   SimpleStorage:
+    # Field data transport. NIXL requires the optional UCX plugin.
+    payload_backend: zmq
     # Maximum number of experience samples to hold across all storage units.
     # Set to null for unlimited capacity (no capacity check).
     total_storage_size: null

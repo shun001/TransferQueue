@@ -1,0 +1,154 @@
+# Copyright 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright 2025 The TransferQueue Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""NIXL UCX registration and READ, owned by the adapter's I/O thread."""
+
+import asyncio
+import ctypes
+from dataclasses import dataclass
+from time import monotonic
+from uuid import uuid4
+
+from transfer_queue.storage.payload_transfer.errors import TransferError
+from transfer_queue.storage.payload_transfer.nixl_protocol import pack_message, unpack_message
+
+_BACKENDS = ["UCX"]
+# Keep memory and its agent alive if the binding cannot prove native quiescence.
+_quarantined = []
+_MAX_NATIVE_BYTES = 2 * 1024**3
+
+
+@dataclass
+class Region:
+    buffer: bytearray
+    address: int
+    registration: object
+    handle: object = None
+
+
+def agent_name(value):
+    return value.decode() if isinstance(value, bytes) else value
+
+
+class NixlNative:
+    def __init__(self):
+        try:
+            from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
+        except ImportError as exc:
+            raise RuntimeError("the nixl payload backend requires NIXL with the UCX plugin") from exc
+        if _quarantined:
+            raise TransferError("restart the process before creating another NIXL agent after unsafe teardown")
+        self.name = "tq_" + uuid4().hex
+        self.agent = nixl_agent(
+            self.name,
+            nixl_agent_config(
+                backends=_BACKENDS,
+                enable_listen_thread=False,
+                enable_prog_thread=True,
+                sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT,
+            ),
+        )
+        # Captured before registration: the 1.5 Python convenience API cannot
+        # construct an empty registration descriptor from [].
+        self._connection_metadata = self.agent.get_agent_metadata()
+        self.regions = {}
+        self.pending_reads = {}
+        self.bytes = 0
+
+    def connection_metadata(self):
+        return self._connection_metadata
+
+    def load(self, metadata):
+        return agent_name(self.agent.add_remote_agent(metadata))
+
+    def _register(self, buffer):
+        size = len(buffer)
+        if self.bytes + size > _MAX_NATIVE_BYTES:
+            raise TransferError("NIXL registered memory budget exhausted")
+        address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
+        registration = self.agent.register_memory([(address, size, 0, "")], "DRAM", backends=_BACKENDS)
+        region = Region(buffer, address, registration)
+        self.regions[address] = region
+        self.bytes += size
+        return region
+
+    def free(self, region):
+        if region.handle is not None:
+            raise RuntimeError("cannot unregister memory held by an active READ")
+        self.agent.deregister_memory(region.registration, backends=_BACKENDS)
+        del self.regions[region.address]
+        self.bytes -= len(region.buffer)
+
+    def offer(self, data):
+        region = self._register(pack_message(data, _MAX_NATIVE_BYTES - self.bytes))
+        try:
+            metadata = self.agent.get_partial_agent_metadata(region.registration, backends=_BACKENDS)
+        except Exception:
+            self.free(region)
+            raise
+        return region, (region.address, len(region.buffer), metadata)
+
+    async def read(self, peer, offer, *, timeout):
+        address, size, metadata = offer
+        if type(address) is not int or address <= 0 or type(size) is not int or not 0 < size <= _MAX_NATIVE_BYTES:
+            raise TransferError("invalid NIXL READ offer")
+        if size > _MAX_NATIVE_BYTES - self.bytes:
+            raise TransferError("NIXL receive memory budget exhausted")
+        if self.load(metadata) != peer:
+            raise TransferError("NIXL READ metadata belongs to a different peer")
+        region = self._register(bytearray(size))
+        try:
+            local = self.agent.get_xfer_descs([(region.address, size, 0)], "DRAM")
+            remote = self.agent.get_xfer_descs([(address, size, 0)], "DRAM")
+            region.handle = self.agent.initialize_xfer("READ", local, remote, peer, backends=_BACKENDS)
+            state = self.agent.transfer(region.handle)
+            deadline = monotonic() + timeout
+            while state == "PROC":
+                if monotonic() >= deadline:
+                    raise asyncio.TimeoutError("NIXL READ still in progress")
+                await asyncio.sleep(0.001)
+                state = self.agent.check_xfer_state(region.handle)
+            if state != "DONE":
+                raise TransferError(f"NIXL READ entered {state}")
+            self.agent.release_xfer_handle(region.handle)
+            region.handle = None
+            return unpack_message(region.buffer), size
+        finally:
+            if region.handle is None:
+                self.free(region)
+            else:
+                self.pending_reads[region.address] = region
+
+    def reap_reads(self):
+        """A timed-out READ retains its destination until NIXL reports DONE."""
+        for address, region in list(self.pending_reads.items()):
+            try:
+                state = self.agent.check_xfer_state(region.handle)
+                if state == "PROC":
+                    continue
+                if state == "DONE":
+                    self.agent.release_xfer_handle(region.handle)
+                    region.handle = None
+                    self.free(region)
+            except Exception:
+                # No safe proof of quiescence; close() retains this region.
+                pass
+            del self.pending_reads[address]
+
+    def close(self):
+        if self.regions:
+            _quarantined.append(self)
+            raise TransferError(f"NIXL teardown retained {self.bytes} bytes pending process exit")
+        self.agent = None
