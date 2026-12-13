@@ -42,3 +42,14 @@ __all__ = [
     "TransferTimeout",
     "ZmqPayloadTransfer",
 ]
+
+
+def create_payload_transfer(config, *, owner_id, pool=None):
+    backend = config.get("payload_backend", "zmq")
+    if backend == "zmq":
+        return ZmqPayloadTransfer(owner_id=owner_id, pool=pool)
+    if backend == "nixl":
+        from transfer_queue.storage.payload_transfer.nixl import NixlPayloadTransfer
+
+        return NixlPayloadTransfer(owner_id=owner_id, pool=pool)
+    raise ValueError(f"unsupported SimpleStorage payload backend: {backend!r}")

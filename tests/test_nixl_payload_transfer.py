@@ -1,0 +1,192 @@
+# Copyright 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright 2025 The TransferQueue Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exercise NIXL RPC framing and lifecycle without requiring RDMA hardware."""
+
+import asyncio
+from collections import defaultdict
+from threading import Lock, get_ident
+from uuid import uuid4
+
+import pytest
+import torch
+import zmq.asyncio
+
+from transfer_queue.storage.payload_transfer import Operation, PayloadReply, RequestHeader, StorageRejected
+from transfer_queue.storage.payload_transfer.bootstrap_rpc import PayloadBootstrapServer
+from transfer_queue.storage.payload_transfer.nixl import NixlPayloadTransfer
+from transfer_queue.storage.payload_transfer.nixl_native import NixlNative, Region
+from transfer_queue.storage.payload_transfer.nixl_protocol import pack_message, unpack_message
+from transfer_queue.storage.simple_storage import SimpleStorageUnit
+from transfer_queue.utils.zmq_utils import STORAGE_MANAGER_IDENTITY_PREFIX, ZMQSocketPool
+
+
+class FakeNative:
+    def __init__(self, fabric):
+        self.name = uuid4().hex
+        self.owner = get_ident()
+        self.agent = self
+        self.fabric = fabric
+        self.regions = {}
+
+    def connection_metadata(self):
+        assert get_ident() == self.owner
+        return self.name.encode()
+
+    def load(self, metadata):
+        assert get_ident() == self.owner
+        return metadata.decode()
+
+    def send_notif(self, peer, message):
+        assert get_ident() == self.owner
+        lock, mailboxes, _ = self.fabric
+        with lock:
+            mailboxes[peer][self.name].append(message)
+
+    def get_new_notifs(self, *, backends):
+        assert get_ident() == self.owner
+        lock, mailboxes, _ = self.fabric
+        with lock:
+            return mailboxes.pop(self.name, {})
+
+    def offer(self, data):
+        assert get_ident() == self.owner
+        address = uuid4().int
+        buffer = pack_message(data, 10**7)
+        region = Region(buffer, address, None)
+        lock, _, memory = self.fabric
+        with lock:
+            self.regions[address] = region
+            memory[address] = buffer
+        return region, str(address)
+
+    async def read(self, peer, offer, *, timeout):
+        assert get_ident() == self.owner
+        lock, _, memory = self.fabric
+        with lock:
+            buffer = bytearray(memory[int(offer)])
+        return unpack_message(buffer), len(buffer)
+
+    def free(self, region):
+        lock, _, memory = self.fabric
+        with lock:
+            del self.regions[region.address], memory[region.address]
+
+    def check_remote_metadata(self, peer):
+        assert get_ident() == self.owner
+        return False
+
+    def remove_remote_agent(self, peer):
+        assert get_ident() == self.owner
+
+    def reap_reads(self):
+        assert get_ident() == self.owner
+
+    def close(self):
+        assert not self.regions
+
+
+@pytest.mark.asyncio
+async def test_nixl_reuses_bootstrap_for_fragmented_control_and_storage_requests(monkeypatch):
+    fabric = Lock(), defaultdict(lambda: defaultdict(list)), {}
+    bootstraps = []
+    original_exchange = PayloadBootstrapServer.exchange
+
+    def exchange(bootstrap, body):
+        bootstraps.append(body)
+        return original_exchange(bootstrap, body)
+
+    monkeypatch.setattr(PayloadBootstrapServer, "exchange", exchange)
+    from transfer_queue.storage import simple_storage
+
+    def create(config, *, owner_id):
+        return NixlPayloadTransfer(owner_id=owner_id, native_factory=lambda: FakeNative(fabric))
+
+    monkeypatch.setattr(simple_storage, "create_payload_transfer", create)
+    monkeypatch.setattr(simple_storage, "get_node_ip_address", lambda: "127.0.0.1")
+    unit = SimpleStorageUnit.__ray_metadata__.modified_class({"payload_backend": "nixl"})
+    context = zmq.asyncio.Context()
+    owner = STORAGE_MANAGER_IDENTITY_PREFIX + uuid4().hex
+    pool = ZMQSocketPool(context, owner, "put_get_socket", timeout=2)
+    client = NixlPayloadTransfer(owner_id=owner, pool=pool, native_factory=lambda: FakeNative(fabric))
+    peer = unit.payload_peer_info
+    try:
+        get_header = RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x"]})
+        await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.arange(7)]})
+        with pytest.raises(StorageRejected) as error:
+            await client.request(peer, RequestHeader(Operation.GET, {"global_indexes": [1], "fields": ["x"]}))
+        assert error.value.missing_key
+        update = RequestHeader(
+            Operation.UPDATE,
+            {
+                "global_indexes": [0],
+                "merge_fn": lambda old, new: old.add_(new),
+                "merge_plan": {"x": {"held": [True], "dtype": torch.int64, "is_non_tensor": False}},
+            },
+        )
+        reply = await client.request(peer, update, send={"x": [torch.ones(7, dtype=torch.int64)]})
+        assert reply.meta["stored_shapes"]["x"]["shapes"] == [[7]]
+        parsed = RequestHeader(
+            Operation.GET,
+            dict(get_header.params, data_parser=lambda data, *_: data, parser_args=b"x" * 100_000),
+        )
+        results = await asyncio.gather(*(client.request(peer, parsed) for _ in range(3)))
+        for result in results:
+            assert isinstance(result, PayloadReply)
+            torch.testing.assert_close(result.payload["x"][0], torch.arange(7) + 1)
+        assert len(bootstraps) == 1
+        assert set(bootstraps[0]) == {"backend", "version", "generation", "handshake_id", "blob"}
+        assert not fabric[2]
+    finally:
+        client.shutdown()
+        unit.shutdown()
+        pool.close()
+        context.destroy(linger=0)
+
+
+def test_timed_out_read_is_not_released_until_done():
+    handle = object()
+    actions = []
+
+    class Agent:
+        state = "PROC"
+
+        def check_xfer_state(self, current):
+            assert current is handle
+            return self.state
+
+        def release_xfer_handle(self, current):
+            assert current is handle
+            actions.append("release")
+
+        def deregister_memory(self, registration, *, backends):
+            assert registration == "registration"
+            actions.append("deregister")
+
+    native = NixlNative.__new__(NixlNative)
+    native.agent = Agent()
+    region = Region(bytearray(16), 1, "registration", handle)
+    native.regions = {1: region}
+    native.pending_reads = {1: region}
+    native.bytes = 16
+    native.reap_reads()
+    assert native.regions == {1: region}
+    assert actions == []
+    native.agent.state = "DONE"
+    native.reap_reads()
+    assert actions == ["release", "deregister"]
+    assert not native.regions
+    assert not native.pending_reads
+    assert native.bytes == 0

@@ -1,0 +1,442 @@
+# Copyright 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright 2025 The TransferQueue Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""SimpleStorage payload RPCs over NIXL notifications and receiver-initiated READ."""
+
+import asyncio
+import logging
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from threading import Event, Lock, Thread
+from uuid import uuid4
+
+import msgpack
+
+from transfer_queue.storage.payload_transfer.base import (
+    Operation,
+    PayloadPeerInfo,
+    PayloadReply,
+    PayloadTransfer,
+    RequestHeader,
+)
+from transfer_queue.storage.payload_transfer.bootstrap_rpc import exchange_payload_bootstrap
+from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
+from transfer_queue.storage.payload_transfer.nixl_native import NixlNative, agent_name
+from transfer_queue.storage.payload_transfer.nixl_protocol import (
+    CHUNK_BYTES,
+    MAX_CONTROL_BYTES,
+    Assembly,
+    pack_message,
+    packet,
+    parse_packet,
+    unpack_message,
+)
+from transfer_queue.utils.zmq_utils import ZMQServerInfo
+
+logger = logging.getLogger(__name__)
+
+_READY, _READY_ACK, _SMALL, _START, _CHUNK, _ACK = range(6)
+_TIMEOUT = 30
+_MAX_SESSIONS = 128
+_MAX_ASSEMBLY_BYTES = 32 * 1024 * 1024
+_DELIVERED = 2**32 - 1
+
+
+@dataclass
+class Session:
+    peer: str
+    id: bytes
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    inbox: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=8))
+    ack: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=8))
+    next_message: int = 0
+    received: int = 0
+    assembly: Assembly | None = None
+    worker: asyncio.Task | None = None
+    failed: bool = False
+    bootstrap_blob: bytes | None = None
+
+
+class NixlPayloadTransfer(PayloadTransfer):
+    def __init__(self, *, owner_id, pool=None, native_factory=NixlNative):
+        self.owner_id = owner_id
+        self.pool = pool
+        self._closing = Event()
+        self._admission = Lock()
+        self._started = Future()
+        self._stopped = Future()
+        self._native_factory = native_factory
+        self._handler = None
+        self.on_session_retired = None
+        self._executor = None
+        self._sessions = {}
+        self._clients = {}
+        self._client_locks = {}
+        self._tasks = set()
+        self._thread = Thread(target=self._run, name="tq-nixl-io", daemon=True)
+        self._thread.start()
+        self._started.result()
+
+    def _run(self):
+        try:
+            asyncio.run(self._run_loop())
+            self._stopped.set_result(None)
+        except Exception as exc:
+            if not self._started.done():
+                self._started.set_exception(exc)
+            else:
+                self._stopped.set_exception(exc)
+
+    async def _run_loop(self):
+        self._loop = asyncio.get_running_loop()
+        self._stop = asyncio.Event()
+        self._native = self._native_factory()
+        self._started.set_result(None)
+        try:
+            while not self._stop.is_set():
+                self._native.reap_reads()
+                try:
+                    notifications = self._native.agent.get_new_notifs(backends=["UCX"])
+                except Exception:
+                    logger.exception("NIXL notification poll failed")
+                    await asyncio.sleep(0.1)
+                    continue
+                for raw_peer, messages in notifications.items():
+                    for raw in messages:
+                        self._receive_packet(agent_name(raw_peer), raw)
+                await asyncio.sleep(0.001)
+        finally:
+            tasks = list(self._tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if self._executor is not None:
+                self._executor.shutdown(wait=True, cancel_futures=True)
+            self._native.close()
+
+    def _submit(self, coroutine):
+        with self._admission:
+            if self._closing.is_set():
+                coroutine.close()
+                raise TransferError("NIXL payload transfer is closing")
+            return asyncio.run_coroutine_threadsafe(self._track(coroutine), self._loop)
+
+    async def _track(self, coroutine):
+        task = asyncio.current_task()
+        self._tasks.add(task)
+        try:
+            return await coroutine
+        finally:
+            self._tasks.discard(task)
+
+    def listen(self, *, handle, address=None):
+        self._handler = handle
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tq-nixl-storage")
+        return PayloadPeerInfo("nixl", address)
+
+    def submit_bootstrap(self, blob):
+        return self._submit(self._accept_bootstrap(blob))
+
+    async def _accept_bootstrap(self, blob):
+        if len(self._sessions) >= _MAX_SESSIONS:
+            raise TransferError("NIXL session limit reached")
+        name, metadata = msgpack.unpackb(blob)
+        if not isinstance(name, str) or not isinstance(metadata, bytes):
+            raise ValueError("invalid NIXL connection metadata")
+        self._load_connection(name, metadata)
+        session = Session(name, uuid4().bytes, bootstrap_blob=blob)
+        self._sessions[session.id] = session
+        return msgpack.packb((self._native.name, session.id, self._native.connection_metadata()), use_bin_type=True)
+
+    def _load_connection(self, name, metadata):
+        # A new logical session can share a still-live native endpoint. Loading
+        # it again could invalidate metadata still referenced by a retired READ.
+        if self._native.agent.check_remote_metadata(name):
+            return
+        if self._native.load(metadata) != name:
+            raise TransferError("NIXL bootstrap agent identity mismatch")
+
+    async def _connect(self, address):
+        if len(self._sessions) >= _MAX_SESSIONS:
+            raise TransferError("NIXL session limit reached")
+        metadata = self._native.connection_metadata()
+        request = msgpack.packb((self._native.name, metadata), use_bin_type=True)
+        handshake_id = uuid4().hex
+        for attempt in range(2):
+            try:
+                response = await exchange_payload_bootstrap(
+                    self.pool,
+                    address,
+                    owner_id=self.owner_id,
+                    generation=self._native.name,
+                    handshake_id=handshake_id,
+                    blob=request,
+                    timeout=5,
+                )
+                break
+            except TransferTimeout:
+                if attempt:
+                    raise
+        name, session_id, remote_md = msgpack.unpackb(response)
+        if not isinstance(name, str) or not isinstance(session_id, bytes) or len(session_id) != 16:
+            raise TransferError("invalid NIXL bootstrap response")
+        self._load_connection(name, remote_md)
+        session = Session(name, session_id)
+        self._sessions[session.id] = session
+        self._clients[address.id] = session
+        for attempt in range(3):
+            self._notify(session, 0, _READY)
+            try:
+                await asyncio.wait_for(session.ready.wait(), timeout=2)
+                return session
+            except asyncio.TimeoutError as exc:
+                if attempt == 2:
+                    session.failed = True
+                    raise TransferTimeout("NIXL READY handshake timed out") from exc
+
+    def _notify(self, session, message, kind, offset=0, size=0, payload=b""):
+        self._native.agent.send_notif(session.peer, packet(session.id, message, kind, offset, size, payload))
+
+    async def _send(self, session, body):
+        await self._send_buffer(session, pack_message(body, MAX_CONTROL_BYTES))
+
+    async def _send_buffer(self, session, buffer):
+        session.next_message += 1
+        message = session.next_message
+        size = len(buffer)
+        if size <= CHUNK_BYTES:
+            self._notify(session, message, _SMALL, size=size, payload=bytes(buffer))
+            await self._expect_ack(session, message, _DELIVERED)
+            return
+        self._notify(session, message, _START, size=size)
+        await self._expect_ack(session, message, size)
+        for offset in range(0, size, CHUNK_BYTES):
+            self._notify(session, message, _CHUNK, offset, size, bytes(buffer[offset : offset + CHUNK_BYTES]))
+            await self._expect_ack(session, message, offset)
+
+    @staticmethod
+    async def _expect_ack(session, message, offset):
+        if await asyncio.wait_for(session.ack.get(), _TIMEOUT) != (message, offset):
+            raise TransferError("unexpected NIXL fragment acknowledgement")
+
+    def _receive_packet(self, peer, raw):
+        session = None
+        try:
+            sid, message, kind, offset, size, body = parse_packet(raw)
+            session = self._sessions.get(sid)
+            if session is None or session.peer != peer or session.failed:
+                return
+            if kind == _READY and self._handler is not None:
+                session.ready.set()
+                self._notify(session, 0, _READY_ACK)
+                return
+            if kind == _READY_ACK and self._handler is None:
+                session.ready.set()
+                return
+            if not session.ready.is_set():
+                return
+            if kind == _ACK:
+                session.ack.put_nowait((message, offset))
+                return
+            if message <= session.received:
+                return
+            if message != session.received + 1:
+                raise TransferError("out of sequence NIXL control message")
+            if kind == _START:
+                used = sum(s.assembly.size for s in self._sessions.values() if s.assembly is not None)
+                if session.assembly is not None or used + size > _MAX_ASSEMBLY_BYTES:
+                    raise TransferError("NIXL reassembly budget exhausted")
+                session.assembly = Assembly(size)
+                self._notify(session, message, _ACK, offset=size)
+                return
+            if kind == _CHUNK:
+                assembly = session.assembly
+                if assembly is None or assembly.size != size:
+                    raise TransferError("NIXL fragment has no matching offer")
+                complete = assembly.add(offset, body)
+                self._notify(session, message, _ACK, offset=offset)
+                if not complete:
+                    return
+                body = assembly.buffer
+                session.assembly = None
+            elif kind != _SMALL or len(body) != size or session.assembly is not None:
+                raise TransferError("invalid NIXL control packet")
+            session.received = message
+            session.inbox.put_nowait(body)
+            if kind == _SMALL:
+                self._notify(session, message, _ACK, offset=_DELIVERED)
+            if self._handler is not None and session.worker is None and not self._closing.is_set():
+                session.worker = asyncio.create_task(self._track(self._serve(session)))
+        except Exception:
+            if session is not None and session.peer == peer:
+                session.failed = True
+                session.assembly = None
+            logger.exception("invalid NIXL notification from %s", peer)
+
+    @staticmethod
+    async def _receive(session):
+        return unpack_message(await asyncio.wait_for(session.inbox.get(), _TIMEOUT))
+
+    async def _serve(self, session):
+        try:
+            while not self._closing.is_set():
+                raw = await session.inbox.get()
+                command = unpack_message(raw)
+                if tuple(command) == ("close",):
+                    await self._send(session, ("closed",))
+                    self._retire(session)
+                    return
+                operation, params, offer = command
+                header = RequestHeader(Operation(operation), params)
+                data = None
+                if header.operation != Operation.GET:
+                    data, _ = await self._native.read(session.peer, offer, timeout=_TIMEOUT)
+                    await self._send(session, ("read_done",))
+                try:
+                    reply = await self._loop.run_in_executor(self._executor, self._handler, header, data)
+                except StorageRejected as exc:
+                    await self._send(session, ("rejected", str(exc), exc.missing_key))
+                    if tuple(await self._receive(session)) != ("result_ack",):
+                        raise TransferError("expected NIXL rejection acknowledgement") from exc
+                    continue
+                if header.operation == Operation.GET:
+                    region, offer = self._native.offer(reply.payload)
+                    await self._send(session, ("offer", reply.meta, offer))
+                    if tuple(await self._receive(session)) != ("release",):
+                        raise TransferError("expected NIXL GET release")
+                    self._native.free(region)
+                    await self._send(session, ("released",))
+                else:
+                    await self._send(session, ("result", reply.meta))
+                    if tuple(await self._receive(session)) != ("result_ack",):
+                        raise TransferError("expected NIXL result acknowledgement")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            session.failed = True
+            logger.exception("NIXL storage session failed")
+
+    async def request(self, peer_info, header, *, send=None):
+        if self.pool is None or peer_info.backend != "nixl" or not isinstance(peer_info.address, ZMQServerInfo):
+            raise TransferError("invalid NIXL payload peer")
+        if (header.operation == Operation.GET) != (send is None):
+            raise ValueError("GET takes no send data and PUT/UPDATE require send data")
+        staging_lock = Lock()
+        cancelled = Event()
+        future = self._submit(self._request(peer_info.address, header, send, staging_lock, cancelled))
+        wrapped = asyncio.wrap_future(future)
+        # Caller cancellation cannot revoke an exported buffer or cancel a shared handshake.
+        wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        try:
+            return await asyncio.shield(wrapped)
+        except asyncio.CancelledError:
+            # Wait only for local staging to finish. No native call may read caller
+            # memory once cancellation returns to the caller.
+            with staging_lock:
+                cancelled.set()
+            raise
+
+    async def _request(self, address, header, data, staging_lock, cancelled):
+        lock = self._client_locks.setdefault(address.id, asyncio.Lock())
+        async with lock:
+            if self._closing.is_set():
+                raise TransferError("NIXL payload transfer is closing")
+            session = self._clients.get(address.id)
+            if session is None or session.failed:
+                session = await self._connect(address)
+            with staging_lock:
+                if cancelled.is_set():
+                    return None
+                region, offer = self._native.offer(data) if data is not None else (None, None)
+                try:
+                    request_buffer = pack_message((header.operation.value, header.params, offer), MAX_CONTROL_BYTES)
+                except Exception:
+                    if region is not None:
+                        self._native.free(region)
+                    raise
+            try:
+                await self._send_buffer(session, request_buffer)
+                result = await self._receive(session)
+                size = 0
+                if region is not None:
+                    if tuple(result) != ("read_done",):
+                        raise TransferError("expected NIXL PUT/UPDATE READ completion")
+                    size = len(region.buffer)
+                    self._native.free(region)
+                    result = await self._receive(session)
+                kind, *fields = result
+                if kind == "rejected":
+                    await self._send(session, ("result_ack",))
+                    raise StorageRejected(fields[0], missing_key=fields[1])
+                if kind == "offer" and header.operation == Operation.GET:
+                    meta, remote_offer = fields
+                    payload, size = await self._native.read(session.peer, remote_offer, timeout=_TIMEOUT)
+                    await self._send(session, ("release",))
+                    if tuple(await self._receive(session)) != ("released",):
+                        raise TransferError("expected NIXL GET release acknowledgement")
+                    return PayloadReply(meta=meta, payload=payload, wire_bytes=size)
+                if kind == "result" and header.operation != Operation.GET:
+                    await self._send(session, ("result_ack",))
+                    return PayloadReply(meta=fields[0], wire_bytes=size)
+                raise TransferError("invalid NIXL storage response")
+            except StorageRejected:
+                raise
+            except asyncio.TimeoutError as exc:
+                session.failed = True
+                raise TransferTimeout("NIXL payload request timed out") from exc
+            except Exception as exc:
+                session.failed = True
+                raise TransferError(f"NIXL payload request failed: {exc}") from exc
+
+    def _retire(self, session):
+        del self._sessions[session.id]
+        if not any(other.peer == session.peer for other in self._sessions.values()):
+            self._native.agent.remove_remote_agent(session.peer)
+        if session.bootstrap_blob is not None and self.on_session_retired is not None:
+            self.on_session_retired(session.bootstrap_blob)
+
+    async def _close_session(self, session):
+        if session.failed or not session.ready.is_set():
+            return
+        try:
+            await self._send(session, ("close",))
+            if tuple(await self._receive(session)) == ("closed",):
+                self._retire(session)
+        except Exception:
+            logger.warning("NIXL session close handshake did not finish", exc_info=True)
+
+    async def _drain(self):
+        deadline = self._loop.time() + _TIMEOUT
+        while self._native.regions or any(lock.locked() for lock in self._client_locks.values()):
+            if self._loop.time() >= deadline:
+                break
+            await asyncio.sleep(0.01)
+        if self.pool is not None and not self._native.regions:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(self._close_session(session) for session in self._clients.values())), 2
+                )
+            except asyncio.TimeoutError:
+                logger.warning("NIXL close acknowledgement timed out")
+        self._stop.set()
+
+    def shutdown(self):
+        with self._admission:
+            if self._closing.is_set():
+                return
+            self._closing.set()
+            asyncio.run_coroutine_threadsafe(self._drain(), self._loop)
+        self._thread.join()
+        self._stopped.result()

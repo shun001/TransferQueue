@@ -39,7 +39,7 @@ from transfer_queue.storage.payload_transfer import (
     StorageRejected,
     TransferError,
     TransferTimeout,
-    ZmqPayloadTransfer,
+    create_payload_transfer,
 )
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
@@ -240,7 +240,9 @@ class AsyncSimpleStorageManager(StorageManager):
 
         self.storage_unit_infos = self._register_servers(server_infos)
         self._payload_peers = self._resolve_payload_peers(config.get("payload_peers"))
-        self.payload_transfer = ZmqPayloadTransfer(owner_id=self.storage_manager_id, pool=self.storage_rpc_pool)
+        self.payload_transfer = create_payload_transfer(
+            config, owner_id=self.storage_manager_id, pool=self.storage_rpc_pool
+        )
         self._warn_if_pool_can_exhaust_context(len(self.storage_unit_infos))
 
     def _resolve_payload_peers(self, raw_peers: Any) -> dict[str, PayloadPeerInfo]:

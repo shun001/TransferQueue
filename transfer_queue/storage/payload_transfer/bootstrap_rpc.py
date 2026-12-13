@@ -119,6 +119,14 @@ class PayloadBootstrapServer:
             raise ValueError("invalid bootstrap response metadata")
         return result
 
+    def retire(self, blob: bytes):
+        """Remove the bootstrap record after its native session is closed."""
+        with self._lock:
+            for key, (original, future) in self._sessions.items():
+                if original == blob and future.done():
+                    del self._sessions[key]
+                    break
+
     def shutdown(self):
         """Reject admission and drain accepted metadata operations before agent teardown."""
         with self._lock:
