@@ -22,7 +22,8 @@ from time import monotonic
 from uuid import uuid4
 
 from transfer_queue.storage.payload_transfer.errors import TransferError
-from transfer_queue.storage.payload_transfer.nixl_protocol import pack_message, unpack_message
+from transfer_queue.storage.payload_transfer.nixl_protocol import unpack_message
+from transfer_queue.utils.serial_utils import calc_packed_size, encode, pack_into
 
 _BACKENDS = ["UCX"]
 # Keep memory and its agent alive if the binding cannot prove native quiescence.
@@ -36,6 +37,8 @@ class Region:
     address: int
     registration: object
     handle: object = None
+    source_key: tuple | None = None
+    metadata: bytes | None = None
 
 
 def agent_name(value):
@@ -65,6 +68,8 @@ class NixlNative:
         self._connection_metadata = self.agent.get_agent_metadata()
         self.regions = {}
         self.pending_reads = {}
+        self.idle_sources = {}
+        self.remote_sources = {}
         self.bytes = 0
 
     def connection_metadata(self):
@@ -91,14 +96,46 @@ class NixlNative:
         del self.regions[region.address]
         self.bytes -= len(region.buffer)
 
-    def offer(self, data):
-        region = self._register(pack_message(data, _MAX_NATIVE_BYTES - self.bytes))
+    def offer(self, peer, data):
+        frames = encode(data)
+        size = calc_packed_size(frames)
+        # Keep each published address registered until peer retirement. NIXL
+        # 1.5 rejects overlapping registrations in its remote metadata cache.
+        base = max(4096, 1 << (size.bit_length() - 1))
+        capacity = base if size <= base else base + base // 2 if size <= base + base // 2 else base * 2
+        key = peer, capacity
+        available = self.idle_sources.get(key)
+        if available:
+            region = available.pop()
+            self.regions[region.address] = region
+        else:
+            if capacity > _MAX_NATIVE_BYTES - self.bytes:
+                raise TransferError("NIXL source memory budget exhausted")
+            region = self._register(bytearray(capacity))
+            region.source_key = key
+            try:
+                region.metadata = self.agent.get_partial_agent_metadata(region.registration, backends=_BACKENDS)
+            except Exception:
+                self.free(region)
+                raise
         try:
-            metadata = self.agent.get_partial_agent_metadata(region.registration, backends=_BACKENDS)
+            pack_into(region.buffer, frames)
         except Exception:
-            self.free(region)
+            self.release_offer(region)
             raise
-        return region, (region.address, len(region.buffer), metadata)
+        return region, (region.address, size, region.metadata)
+
+    def release_offer(self, region):
+        self.idle_sources.setdefault(region.source_key, []).append(region)
+        del self.regions[region.address]
+
+    def retire_peer(self, peer):
+        self.agent.remove_remote_agent(peer)
+        self.remote_sources.pop(peer, None)
+        for key in [key for key in self.idle_sources if key[0] == peer]:
+            for region in self.idle_sources.pop(key):
+                self.regions[region.address] = region
+                self.free(region)
 
     async def read(self, peer, offer, *, timeout):
         address, size, metadata = offer
@@ -106,8 +143,13 @@ class NixlNative:
             raise TransferError("invalid NIXL READ offer")
         if size > _MAX_NATIVE_BYTES - self.bytes:
             raise TransferError("NIXL receive memory budget exhausted")
-        if self.load(metadata) != peer:
-            raise TransferError("NIXL READ metadata belongs to a different peer")
+        known = self.remote_sources.setdefault(peer, {})
+        if address not in known:
+            if self.load(metadata) != peer:
+                raise TransferError("NIXL READ metadata belongs to a different peer")
+            known[address] = metadata
+        elif known[address] != metadata:
+            raise TransferError("NIXL source address changed its registration before peer retirement")
         region = self._register(bytearray(size))
         try:
             local = self.agent.get_xfer_descs([(region.address, size, 0)], "DRAM")
@@ -151,4 +193,9 @@ class NixlNative:
         if self.regions:
             _quarantined.append(self)
             raise TransferError(f"NIXL teardown retained {self.bytes} bytes pending process exit")
+        for available in self.idle_sources.values():
+            for region in available:
+                self.regions[region.address] = region
+                self.free(region)
+        self.idle_sources.clear()
         self.agent = None

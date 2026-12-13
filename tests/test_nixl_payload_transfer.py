@@ -61,7 +61,7 @@ class FakeNative:
         with lock:
             return mailboxes.pop(self.name, {})
 
-    def offer(self, data):
+    def offer(self, peer, data):
         assert get_ident() == self.owner
         address = uuid4().int
         buffer = pack_message(data, 10**7)
@@ -70,16 +70,16 @@ class FakeNative:
         with lock:
             self.regions[address] = region
             memory[address] = buffer
-        return region, str(address)
+        return region, (str(address), len(buffer), b"")
 
     async def read(self, peer, offer, *, timeout):
         assert get_ident() == self.owner
         lock, _, memory = self.fabric
         with lock:
-            buffer = bytearray(memory[int(offer)])
+            buffer = bytearray(memory[int(offer[0])])
         return unpack_message(buffer), len(buffer)
 
-    def free(self, region):
+    def release_offer(self, region):
         lock, _, memory = self.fabric
         with lock:
             del self.regions[region.address], memory[region.address]
@@ -88,7 +88,7 @@ class FakeNative:
         assert get_ident() == self.owner
         return False
 
-    def remove_remote_agent(self, peer):
+    def retire_peer(self, peer):
         assert get_ident() == self.owner
 
     def reap_reads(self):
@@ -100,6 +100,16 @@ class FakeNative:
 
 @pytest.mark.asyncio
 async def test_nixl_reuses_bootstrap_for_fragmented_control_and_storage_requests(monkeypatch):
+    from transfer_queue.storage.payload_transfer import nixl
+
+    caller_loop = asyncio.get_running_loop()
+    exchange_rpc = nixl.exchange_payload_bootstrap
+
+    async def exchange_on_caller(*args, **kwargs):
+        assert asyncio.get_running_loop() is caller_loop
+        return await exchange_rpc(*args, **kwargs)
+
+    monkeypatch.setattr(nixl, "exchange_payload_bootstrap", exchange_on_caller)
     fabric = Lock(), defaultdict(lambda: defaultdict(list)), {}
     bootstraps = []
     original_exchange = PayloadBootstrapServer.exchange

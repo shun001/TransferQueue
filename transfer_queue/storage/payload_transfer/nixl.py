@@ -168,7 +168,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         if self._native.load(metadata) != name:
             raise TransferError("NIXL bootstrap agent identity mismatch")
 
-    async def _connect(self, address):
+    async def _connect(self, address, caller_loop):
         if len(self._sessions) >= _MAX_SESSIONS:
             raise TransferError("NIXL session limit reached")
         metadata = self._native.connection_metadata()
@@ -176,7 +176,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         handshake_id = uuid4().hex
         for attempt in range(2):
             try:
-                response = await exchange_payload_bootstrap(
+                exchange = exchange_payload_bootstrap(
                     self.pool,
                     address,
                     owner_id=self.owner_id,
@@ -185,10 +185,17 @@ class NixlPayloadTransfer(PayloadTransfer):
                     blob=request,
                     timeout=5,
                 )
-                break
-            except TransferTimeout:
-                if attempt:
+                # The management pool is shared with RPCs on the client's loop.
+                try:
+                    exchange_future = asyncio.run_coroutine_threadsafe(exchange, caller_loop)
+                except RuntimeError:
+                    exchange.close()
                     raise
+                response = await asyncio.wait_for(asyncio.wrap_future(exchange_future), timeout=6)
+                break
+            except (TransferTimeout, asyncio.TimeoutError) as exc:
+                if attempt:
+                    raise TransferTimeout("NIXL management bootstrap timed out") from exc
         name, session_id, remote_md = msgpack.unpackb(response)
         if not isinstance(name, str) or not isinstance(session_id, bytes) or len(session_id) != 16:
             raise TransferError("invalid NIXL bootstrap response")
@@ -312,11 +319,11 @@ class NixlPayloadTransfer(PayloadTransfer):
                         raise TransferError("expected NIXL rejection acknowledgement") from exc
                     continue
                 if header.operation == Operation.GET:
-                    region, offer = self._native.offer(reply.payload)
+                    region, offer = self._native.offer(session.peer, reply.payload)
                     await self._send(session, ("offer", reply.meta, offer))
                     if tuple(await self._receive(session)) != ("release",):
                         raise TransferError("expected NIXL GET release")
-                    self._native.free(region)
+                    self._native.release_offer(region)
                     await self._send(session, ("released",))
                 else:
                     await self._send(session, ("result", reply.meta))
@@ -335,7 +342,8 @@ class NixlPayloadTransfer(PayloadTransfer):
             raise ValueError("GET takes no send data and PUT/UPDATE require send data")
         staging_lock = Lock()
         cancelled = Event()
-        future = self._submit(self._request(peer_info.address, header, send, staging_lock, cancelled))
+        caller_loop = asyncio.get_running_loop()
+        future = self._submit(self._request(peer_info.address, header, send, staging_lock, cancelled, caller_loop))
         wrapped = asyncio.wrap_future(future)
         # Caller cancellation cannot revoke an exported buffer or cancel a shared handshake.
         wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
@@ -348,23 +356,23 @@ class NixlPayloadTransfer(PayloadTransfer):
                 cancelled.set()
             raise
 
-    async def _request(self, address, header, data, staging_lock, cancelled):
+    async def _request(self, address, header, data, staging_lock, cancelled, caller_loop):
         lock = self._client_locks.setdefault(address.id, asyncio.Lock())
         async with lock:
             if self._closing.is_set():
                 raise TransferError("NIXL payload transfer is closing")
             session = self._clients.get(address.id)
             if session is None or session.failed:
-                session = await self._connect(address)
+                session = await self._connect(address, caller_loop)
             with staging_lock:
                 if cancelled.is_set():
                     return None
-                region, offer = self._native.offer(data) if data is not None else (None, None)
+                region, offer = self._native.offer(session.peer, data) if data is not None else (None, None)
                 try:
                     request_buffer = pack_message((header.operation.value, header.params, offer), MAX_CONTROL_BYTES)
                 except Exception:
                     if region is not None:
-                        self._native.free(region)
+                        self._native.release_offer(region)
                     raise
             try:
                 await self._send_buffer(session, request_buffer)
@@ -373,8 +381,8 @@ class NixlPayloadTransfer(PayloadTransfer):
                 if region is not None:
                     if tuple(result) != ("read_done",):
                         raise TransferError("expected NIXL PUT/UPDATE READ completion")
-                    size = len(region.buffer)
-                    self._native.free(region)
+                    size = offer[1]
+                    self._native.release_offer(region)
                     result = await self._receive(session)
                 kind, *fields = result
                 if kind == "rejected":
@@ -403,7 +411,7 @@ class NixlPayloadTransfer(PayloadTransfer):
     def _retire(self, session):
         del self._sessions[session.id]
         if not any(other.peer == session.peer for other in self._sessions.values()):
-            self._native.agent.remove_remote_agent(session.peer)
+            self._native.retire_peer(session.peer)
         if session.bootstrap_blob is not None and self.on_session_retired is not None:
             self.on_session_retired(session.bootstrap_blob)
 
