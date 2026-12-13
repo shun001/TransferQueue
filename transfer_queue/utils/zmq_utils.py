@@ -65,6 +65,11 @@ class ZMQRequestType(ExplicitEnum):
     # GENERIC
     REQUEST_ERROR = "REQUEST_ERROR"  # TransferQueueController -> requester, when a request cannot be served
 
+    # Payload session discovery only; business control stays in the backend.
+    PAYLOAD_BOOTSTRAP = "PAYLOAD_BOOTSTRAP"
+    PAYLOAD_BOOTSTRAP_RESPONSE = "PAYLOAD_BOOTSTRAP_RESPONSE"
+    PAYLOAD_BOOTSTRAP_ERROR = "PAYLOAD_BOOTSTRAP_ERROR"
+
     # DATA_OPERATION
     GET_DATA = "GET"
     PUT_DATA = "PUT"

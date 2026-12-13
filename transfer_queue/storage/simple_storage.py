@@ -38,6 +38,7 @@ import sys
 import weakref
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
@@ -62,6 +63,7 @@ from transfer_queue.storage.payload_transfer import (
     StorageRejected,
     ZmqPayloadTransfer,
 )
+from transfer_queue.storage.payload_transfer.bootstrap_rpc import PayloadBootstrapServer
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER as KEY_NOT_FOUND_MARKER
 from transfer_queue.utils import compact_pickle
 from transfer_queue.utils.affinity_utils import (
@@ -933,7 +935,7 @@ class SimpleStorageUnit:
     _arrivals_by_op: dict[str, int] = {}
     _accept_probe = None
 
-    def __init__(self, config: dict[str, Any]):
+    def __init__(self, config: dict[str, Any], *, payload_bootstrap: PayloadBootstrapServer | None = None):
         """Initialize a SimpleStorageUnit from the SimpleStorage config.
 
         Args:
@@ -988,6 +990,7 @@ class SimpleStorageUnit:
         self._metrics: TQMetricsExporter | None = None
         self._perf_monitor = IntervalPerfMonitor(caller_name=self.storage_unit_id)
 
+        self._payload_bootstrap = payload_bootstrap
         self.payload_transfer = ZmqPayloadTransfer(owner_id=self.storage_unit_id)
         self._init_zmq_socket()
         self.payload_peer_info = self.payload_transfer.listen(
@@ -1008,6 +1011,7 @@ class SimpleStorageUnit:
             self._accept_probe,
             self.storage_data,
             self.payload_transfer,
+            self._payload_bootstrap,
         )
 
     def _init_affinity(self, config: dict[str, Any]) -> LocalAffinityPlan | None:
@@ -1297,6 +1301,8 @@ class SimpleStorageUnit:
 
             if is_payload:
                 response_msg = self.payload_transfer.handle_request(request_msg)
+            elif operation == ZMQRequestType.PAYLOAD_BOOTSTRAP:
+                response_msg = self._handle_payload_bootstrap(request_msg)
             elif operation in (ZMQRequestType.CLEAR_DATA, ZMQRequestType.DUMP_ROWS, ZMQRequestType.LOAD_ROWS):
                 with monitor.measure(op_type=operation.name):
                     response_msg = self._handle_storage_request(request_msg)
@@ -1342,6 +1348,19 @@ class SimpleStorageUnit:
                 body={"message": f"{self.storage_unit_id}: failed to serialize response: {type(e).__name__}: {e}"},
             ).serialize()
         self._send_multipart_reply(router_socket, identity, response_frames)
+
+    def _handle_payload_bootstrap(self, request: ZMQMessage) -> ZMQMessage:
+        """Dispatch opaque connection metadata without entering the storage handler."""
+        try:
+            bootstrap = self._payload_bootstrap
+            if bootstrap is None:
+                raise ValueError("payload backend does not support bootstrap")
+            body = {"blob": bootstrap.exchange(request.body)}
+            response_type = ZMQRequestType.PAYLOAD_BOOTSTRAP_RESPONSE
+        except Exception as exc:
+            body = {"message": str(exc), "transient": isinstance(exc, (TimeoutError, FutureTimeoutError))}
+            response_type = ZMQRequestType.PAYLOAD_BOOTSTRAP_ERROR
+        return ZMQMessage.create(request_type=response_type, sender_id=self.storage_unit_id, body=body)
 
     def _handle_storage_request(self, request: ZMQMessage) -> ZMQMessage:
         """Run an administrative operation and encode its existing response contract."""
@@ -1604,12 +1623,15 @@ class SimpleStorageUnit:
         accept_probe: "AcceptQueueProbe | None" = None,
         storage_data: StorageUnitData | None = None,
         payload_transfer: PayloadTransfer | None = None,
+        payload_bootstrap: PayloadBootstrapServer | None = None,
     ) -> None:
         """Clean up resources on garbage collection."""
         logger.info("Shutting down SimpleStorageUnit resources...")
 
         # A transport may need the worker to finish or reject admitted work.
         # Leave it running until the transport has drained its callbacks.
+        if payload_bootstrap is not None:
+            payload_bootstrap.shutdown()
         if payload_transfer is not None:
             payload_transfer.shutdown()
         shutdown_event.set()
