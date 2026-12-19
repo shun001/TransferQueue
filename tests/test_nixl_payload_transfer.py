@@ -280,3 +280,86 @@ async def test_reconnect_beyond_session_budget(monkeypatch):
         assert not client._sessions
         assert len(unit._payload_bootstrap._sessions) <= 1
         assert not fabric[2]
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_publish_drains_private_staging_before_shutdown(monkeypatch):
+    from threading import Event
+
+    from transfer_queue.storage.payload_transfer import TransferError
+
+    started, resume = Event(), Event()
+    async with running(monkeypatch) as (client, unit, peer, fabric):
+        read = unit.payload_transfer._native.read
+
+        async def delayed(*args, **kwargs):
+            started.set()
+            while not resume.is_set():
+                await asyncio.sleep(0.001)
+            return await read(*args, **kwargs)
+
+        monkeypatch.setattr(unit.payload_transfer._native, "read", delayed)
+        x = torch.arange(8)
+        put = RequestHeader(Operation.PUT, {"global_indexes": [0]})
+        task = asyncio.create_task(client.request(peer, put, send={"x": [x]}))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            x.zero_()
+            assert len(client._leases) == 1
+        finally:
+            resume.set()
+        await asyncio.wait_for(asyncio.to_thread(client.shutdown), 5)
+        assert not client._leases and not fabric[2]
+        torch.testing.assert_close(unit.storage_data.field_data["x"][0], torch.arange(8))
+        with pytest.raises(TransferError, match="closing"):
+            await client.request(peer, put, send={"x": [x]})
+
+
+@pytest.mark.asyncio
+async def test_idle_worker_drops_snapshot(monkeypatch):
+    import weakref
+
+    refs = []
+    async with running(monkeypatch) as (client, unit, peer, fabric):
+        handler = unit.payload_transfer._handler
+
+        def capture(header, data):
+            reply = handler(header, data)
+            if reply.payload:
+                refs.append(weakref.ref(reply.payload["x"][0]))
+            return reply
+
+        monkeypatch.setattr(unit.payload_transfer, "_handler", capture)
+        await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.ones(8)]})
+        await client.request(peer, RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x"]}))
+        for _ in range(100):
+            if refs[0]() is None:
+                break
+            await asyncio.sleep(0.01)
+        assert refs[0]() is None
+
+
+def test_registration_pressure_evicts_idle_not_active(monkeypatch):
+    from transfer_queue.storage.payload_transfer.nixl import native as api
+
+    class Agent:
+        def deregister_memory(self, registration, *, backends):
+            assert registration == "idle"
+
+    native = NixlNative.__new__(NixlNative)
+    native.agent = Agent()
+    active = Region(bytearray(4), 1, "active")
+    idle = Region(bytearray(6), 2, "idle", source_key=("peer", 6))
+    native.regions = {1: active, 2: idle}
+    native.idle_sources = {}
+    native.bytes = 10
+    native.release_offer(idle)
+    monkeypatch.setattr(api, "_MAX_NATIVE_BYTES", 10)
+    native._reserve(6)
+    assert native.bytes == 4 and native.regions == {1: active}
+    with pytest.raises(api.TransferError):
+        native._reserve(7)
+    assert native.regions == {1: active}

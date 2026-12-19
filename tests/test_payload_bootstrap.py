@@ -193,3 +193,27 @@ async def test_client_timeout_does_not_cancel_owner_operation(monkeypatch):
             finally:
                 release.set()
             assert await call(unit, pool) == b"server"
+
+
+def test_retire_exact_handshake_and_release_failed_admission():
+    from concurrent.futures import Future
+
+    replies = iter([ValueError("bad metadata"), b"first", b"second", b"third"])
+
+    def submit(blob):
+        future = Future()
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            future.set_exception(reply)
+        else:
+            future.set_result(reply)
+        return future
+
+    server = PayloadBootstrapServer(submit, max_sessions=2)
+    with pytest.raises(ValueError, match="bad metadata"):
+        server.exchange(dict(envelope(), handshake_id="bad"))
+    assert server.exchange(envelope()) == b"first"
+    assert server.exchange(dict(envelope(), handshake_id="two")) == b"second"
+    server.retire(b"second")
+    assert server.exchange(envelope()) == b"first"
+    assert server.exchange(dict(envelope(), handshake_id="three")) == b"third"
