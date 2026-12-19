@@ -17,7 +17,7 @@
 
 import asyncio
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 from uuid import uuid4
 
@@ -39,6 +39,8 @@ class Region:
     handle: object = None
     source_key: tuple | None = None
     metadata: bytes | None = None
+    generation: bytes = field(default_factory=lambda: uuid4().bytes)
+    reader_peer: str | None = None
 
 
 def agent_name(value):
@@ -74,13 +76,16 @@ class NixlNative:
         self.pending_reads = {}
         self.idle_sources = {}
         self.remote_sources = {}
+        self.connections = {}
         self.bytes = 0
 
     def connection_metadata(self):
         return self._connection_metadata
 
     def load(self, metadata):
-        return agent_name(self.agent.add_remote_agent(metadata))
+        name = agent_name(self.agent.add_remote_agent(metadata))
+        self.connections.setdefault(name, metadata)
+        return name
 
     def _register(self, buffer):
         size = len(buffer)
@@ -100,21 +105,35 @@ class NixlNative:
         del self.regions[region.address]
         self.bytes -= len(region.buffer)
 
+    def _reserve(self, size):
+        if size > _MAX_NATIVE_BYTES:
+            raise TransferError("NIXL payload exceeds registered memory budget")
+        # Only acknowledged sources are evictable. The reader invalidates
+        # obsolete remote keys before importing a replacement registration.
+        while self.bytes + size > _MAX_NATIVE_BYTES:
+            if not self.idle_sources:
+                raise TransferError("NIXL registered memory budget exhausted")
+            key = next(iter(self.idle_sources))
+            available = self.idle_sources[key]
+            region = available.pop()
+            if not available:
+                del self.idle_sources[key]
+            self.regions[region.address] = region
+            self.free(region)
+
     def offer(self, peer, data):
         frames = encode(data)
         size = calc_packed_size(frames)
-        # Keep each published address registered until peer retirement. NIXL
-        # 1.5 rejects overlapping registrations in its remote metadata cache.
-        base = max(4096, 1 << (size.bit_length() - 1))
-        capacity = base if size <= base else base + base // 2 if size <= base + base // 2 else base * 2
+        capacity = size
         key = peer, capacity
         available = self.idle_sources.get(key)
         if available:
             region = available.pop()
+            if not available:
+                del self.idle_sources[key]
             self.regions[region.address] = region
         else:
-            if capacity > _MAX_NATIVE_BYTES - self.bytes:
-                raise TransferError("NIXL source memory budget exhausted")
+            self._reserve(capacity)
             region = self._register(bytearray(capacity))
             region.source_key = key
             try:
@@ -127,7 +146,7 @@ class NixlNative:
         except Exception:
             self.release_offer(region)
             raise
-        return region, (region.address, size, region.metadata)
+        return region, (region.address, size, region.metadata, region.generation)
 
     def release_offer(self, region):
         self.idle_sources.setdefault(region.source_key, []).append(region)
@@ -136,6 +155,7 @@ class NixlNative:
     def retire_peer(self, peer):
         self.agent.remove_remote_agent(peer)
         self.remote_sources.pop(peer, None)
+        self.connections.pop(peer, None)
         for key in [key for key in self.idle_sources if key[0] == peer]:
             for region in self.idle_sources.pop(key):
                 self.regions[region.address] = region
@@ -154,19 +174,33 @@ class NixlNative:
             raise
 
     def _prepare_read(self, peer, offer):
-        address, size, metadata = offer
+        address, size, metadata, generation = offer
         if type(address) is not int or address <= 0 or type(size) is not int or not 0 < size <= _MAX_NATIVE_BYTES:
             raise TransferError("invalid NIXL READ offer")
-        if size > _MAX_NATIVE_BYTES - self.bytes:
-            raise TransferError("NIXL receive memory budget exhausted")
+        self._reserve(size)
         known = self.remote_sources.setdefault(peer, {})
-        if address not in known:
+        identity = (size, generation)
+        if known.get(address) != identity:
+            # A recycled virtual address may have a different UCX key. Never
+            # invalidate an endpoint while a transfer still depends on it.
+            overlap = any(a < address + size and address < a + length for a, (length, _) in known.items())
+            if overlap or len(known) >= 128:
+                if self.busy(peer):
+                    raise TransferError("NIXL peer still has outstanding transfers")
+                self.agent.remove_remote_agent(peer)
+                known.clear()
+                if self.load(self.connections[peer]) != peer:
+                    raise TransferError("NIXL connection identity mismatch")
             if self.load(metadata) != peer:
                 raise TransferError("NIXL READ metadata belongs to a different peer")
-            known[address] = metadata
-        elif known[address] != metadata:
-            raise TransferError("NIXL source address changed its registration before peer retirement")
-        return self._register(bytearray(size)), size
+            known[address] = identity
+        region = self._register(bytearray(size))
+        region.reader_peer = peer
+        return region, size
+
+    def busy(self, peer):
+        return any(r.reader_peer == peer or (r.source_key and r.source_key[0] == peer)
+                   for r in self.regions.values())
 
     async def _transfer(self, peer, address, region, size, timeout):
         try:
