@@ -17,6 +17,7 @@
 
 import asyncio
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from threading import Lock, get_ident
 from uuid import uuid4
 
@@ -27,7 +28,7 @@ import zmq.asyncio
 from transfer_queue.storage.payload_transfer import Operation, PayloadReply, RequestHeader, StorageRejected
 from transfer_queue.storage.payload_transfer.nixl import NixlPayloadTransfer
 from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import PayloadBootstrapServer
-from transfer_queue.storage.payload_transfer.nixl.native import NixlNative, Region
+from transfer_queue.storage.payload_transfer.nixl.native import NixlNative, ReadStopped, Region
 from transfer_queue.storage.payload_transfer.nixl.protocol import pack_message, unpack_message
 from transfer_queue.storage.simple_storage import SimpleStorageUnit
 from transfer_queue.utils.zmq_utils import STORAGE_MANAGER_IDENTITY_PREFIX, ZMQSocketPool
@@ -98,27 +99,9 @@ class FakeNative:
         assert not self.regions
 
 
-@pytest.mark.asyncio
-async def test_nixl_reuses_bootstrap_for_fragmented_control_and_storage_requests(monkeypatch):
-    from transfer_queue.storage.payload_transfer import nixl
-
-    caller_loop = asyncio.get_running_loop()
-    exchange_rpc = nixl.exchange_payload_bootstrap
-
-    async def exchange_on_caller(*args, **kwargs):
-        assert asyncio.get_running_loop() is caller_loop
-        return await exchange_rpc(*args, **kwargs)
-
-    monkeypatch.setattr(nixl, "exchange_payload_bootstrap", exchange_on_caller)
+@asynccontextmanager
+async def running(monkeypatch):
     fabric = Lock(), defaultdict(lambda: defaultdict(list)), {}
-    bootstraps = []
-    original_exchange = PayloadBootstrapServer.exchange
-
-    def exchange(bootstrap, body):
-        bootstraps.append(body)
-        return original_exchange(bootstrap, body)
-
-    monkeypatch.setattr(PayloadBootstrapServer, "exchange", exchange)
     from transfer_queue.storage import simple_storage
 
     def create(config, *, owner_id):
@@ -133,6 +116,35 @@ async def test_nixl_reuses_bootstrap_for_fragmented_control_and_storage_requests
     client = NixlPayloadTransfer(owner_id=owner, pool=pool, native_factory=lambda: FakeNative(fabric))
     peer = unit.payload_peer_info
     try:
+        yield client, unit, peer, fabric
+    finally:
+        client.shutdown()
+        unit.shutdown()
+        pool.close()
+        context.destroy(linger=0)
+
+
+@pytest.mark.asyncio
+async def test_nixl_reuses_bootstrap_for_fragmented_control_and_storage_requests(monkeypatch):
+    from transfer_queue.storage.payload_transfer.nixl import transfer as nixl
+
+    caller_loop = asyncio.get_running_loop()
+    exchange_rpc = nixl.exchange_payload_bootstrap
+
+    async def exchange_on_caller(*args, **kwargs):
+        assert asyncio.get_running_loop() is caller_loop
+        return await exchange_rpc(*args, **kwargs)
+
+    monkeypatch.setattr(nixl, "exchange_payload_bootstrap", exchange_on_caller)
+    bootstraps = []
+    original_exchange = PayloadBootstrapServer.exchange
+
+    def exchange(bootstrap, body):
+        bootstraps.append(body)
+        return original_exchange(bootstrap, body)
+
+    monkeypatch.setattr(PayloadBootstrapServer, "exchange", exchange)
+    async with running(monkeypatch) as (client, unit, peer, fabric):
         get_header = RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x"]})
         await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.arange(7)]})
         with pytest.raises(StorageRejected) as error:
@@ -159,11 +171,6 @@ async def test_nixl_reuses_bootstrap_for_fragmented_control_and_storage_requests
         assert len(bootstraps) == 1
         assert set(bootstraps[0]) == {"backend", "version", "generation", "handshake_id", "blob"}
         assert not fabric[2]
-    finally:
-        client.shutdown()
-        unit.shutdown()
-        pool.close()
-        context.destroy(linger=0)
 
 
 def test_timed_out_read_is_not_released_until_done():
@@ -195,8 +202,81 @@ def test_timed_out_read_is_not_released_until_done():
     assert native.regions == {1: region}
     assert actions == []
     native.agent.state = "DONE"
-    native.reap_reads()
+    region.lease = (b"session", 3)
+    region.reader_peer = "source"
+    assert native.reap_reads() == [("source", b"session", 3)]
     assert actions == ["release", "deregister"]
     assert not native.regions
     assert not native.pending_reads
     assert native.bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_unused_offer_and_get_rejection_keep_session_healthy(monkeypatch):
+    async def refuse(*args, **kwargs):
+        raise ReadStopped("no receive memory")
+
+    put = RequestHeader(Operation.PUT, {"global_indexes": [0]})
+    get = RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x"]})
+    async with running(monkeypatch) as (client, unit, peer, fabric):
+        with monkeypatch.context() as patch:
+            patch.setattr(unit.payload_transfer._native, "read", refuse)
+            with pytest.raises(ReadStopped):
+                await client.request(peer, put, send={"x": [1]})
+        assert not fabric[2]
+        await client.request(peer, put, send={"x": [2]})
+        with monkeypatch.context() as patch:
+            patch.setattr(client._native, "read", refuse)
+            with pytest.raises(ReadStopped):
+                await client.request(peer, get)
+        assert not fabric[2]
+        assert (await client.request(peer, get)).payload["x"] == [2]
+        assert len(client._sessions) == 1
+
+
+@pytest.mark.asyncio
+async def test_lost_notifications_do_not_repeat_update(monkeypatch):
+    from transfer_queue.storage.payload_transfer.nixl import transfer as wire
+
+    async with running(monkeypatch) as (client, unit, peer, fabric):
+        await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.ones(1)]})
+        dropped = {"read_done", "result", "result_ack", "release", "released"}
+        original = FakeNative.send_notif
+
+        def lose_once(self, peer, raw):
+            _, _, kind, _, _, body = wire.parse_packet(raw)
+            if kind == wire._SMALL:
+                _, cmd = unpack_message(body)
+                if cmd[0] in dropped:
+                    dropped.remove(cmd[0])
+                    return
+            original(self, peer, raw)
+
+        monkeypatch.setattr(FakeNative, "send_notif", lose_once)
+        update = RequestHeader(
+            Operation.UPDATE,
+            {
+                "global_indexes": [0],
+                "merge_fn": lambda a, b: a.add_(b),
+                "merge_plan": {"x": {"held": [True], "dtype": torch.float32, "is_non_tensor": False}},
+            },
+        )
+        await client.request(peer, update, send={"x": [torch.ones(1)]})
+        get = RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x"]})
+        assert (await client.request(peer, get)).payload["x"][0].item() == 2
+        assert not dropped and not fabric[2]
+
+
+@pytest.mark.asyncio
+async def test_reconnect_beyond_session_budget(monkeypatch):
+    async with running(monkeypatch) as (client, unit, peer, fabric):
+
+        async def retire():
+            client._fail(client._clients[peer.address.id])
+
+        for _ in range(130):
+            await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [1]})
+            await asyncio.wrap_future(client._submit(retire()))
+        assert not client._sessions
+        assert len(unit._payload_bootstrap._sessions) <= 1
+        assert not fabric[2]
