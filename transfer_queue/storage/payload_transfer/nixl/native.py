@@ -66,7 +66,9 @@ class NixlNative:
             nixl_agent_config(
                 backends=_BACKENDS,
                 enable_listen_thread=False,
-                enable_prog_thread=True,
+                # The owning loop already advances UCX via notifications and
+                # READ state checks. A separate progress thread spins when idle.
+                enable_prog_thread=False,
                 sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT,
             ),
         )
