@@ -20,6 +20,7 @@ import logging
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
+from time import monotonic
 from uuid import uuid4
 
 import msgpack
@@ -47,7 +48,7 @@ from transfer_queue.utils.zmq_utils import ZMQServerInfo
 
 logger = logging.getLogger(__name__)
 
-_READY, _READY_ACK, _SMALL, _START, _CHUNK, _ACK = range(6)
+_READY, _READY_ACK, _SMALL, _START, _CHUNK, _ACK, _HEARTBEAT, _ABORT = range(8)
 _TIMEOUT = 30
 _MAX_SESSIONS = 128
 _MAX_ASSEMBLY_BYTES = 32 * 1024 * 1024
@@ -66,7 +67,9 @@ class Session:
     assembly: Assembly | None = None
     worker: asyncio.Task | None = None
     failed: bool = False
-    bootstrap_blob: bytes | None = None
+    bootstrap_response: bytes | None = None
+    last_seen: float = field(default_factory=monotonic)
+    processing: bool = False
 
 
 class NixlPayloadTransfer(PayloadTransfer):
@@ -104,9 +107,13 @@ class NixlPayloadTransfer(PayloadTransfer):
         self._stop = asyncio.Event()
         self._native = self._native_factory()
         self._started.set_result(None)
+        next_check = monotonic() + 5
         try:
             while not self._stop.is_set():
                 self._native.reap_reads()
+                if monotonic() >= next_check:
+                    self._check_sessions()
+                    next_check = monotonic() + 5
                 try:
                     notifications = self._native.agent.get_new_notifs(backends=["UCX"])
                 except Exception:
@@ -125,6 +132,28 @@ class NixlPayloadTransfer(PayloadTransfer):
             if self._executor is not None:
                 self._executor.shutdown(wait=True, cancel_futures=True)
             self._native.close()
+
+    def _check_sessions(self):
+        now = monotonic()
+        for session in list(self._sessions.values()):
+            if session.failed or now - session.last_seen > 3 * _TIMEOUT:
+                self._fail(session)
+            elif session.ready.is_set():
+                try:
+                    self._notify(session, 0, _HEARTBEAT)
+                except Exception:
+                    self._fail(session)
+
+    def _fail(self, session):
+        if session.id not in self._sessions:
+            return
+        session.failed = True
+        session.assembly = None
+        try:
+            self._notify(session, 0, _ABORT)
+        except Exception:
+            logger.debug("NIXL peer unavailable during retirement", exc_info=True)
+        self._retire(session)
 
     def _submit(self, coroutine):
         with self._admission:
@@ -156,9 +185,10 @@ class NixlPayloadTransfer(PayloadTransfer):
         if not isinstance(name, str) or not isinstance(metadata, bytes):
             raise ValueError("invalid NIXL connection metadata")
         self._load_connection(name, metadata)
-        session = Session(name, uuid4().bytes, bootstrap_blob=blob)
+        session = Session(name, uuid4().bytes)
         self._sessions[session.id] = session
-        return msgpack.packb((self._native.name, session.id, self._native.connection_metadata()), use_bin_type=True)
+        session.bootstrap_response = msgpack.packb((self._native.name, session.id, self._native.connection_metadata()), use_bin_type=True)
+        return session.bootstrap_response
 
     def _load_connection(self, name, metadata):
         # A new logical session can share a still-live native endpoint. Loading
@@ -210,7 +240,7 @@ class NixlPayloadTransfer(PayloadTransfer):
                 return session
             except asyncio.TimeoutError as exc:
                 if attempt == 2:
-                    session.failed = True
+                    self._fail(session)
                     raise TransferTimeout("NIXL READY handshake timed out") from exc
 
     def _notify(self, session, message, kind, offset=0, size=0, payload=b""):
@@ -244,6 +274,14 @@ class NixlPayloadTransfer(PayloadTransfer):
             sid, message, kind, offset, size, body = parse_packet(raw)
             session = self._sessions.get(sid)
             if session is None or session.peer != peer or session.failed:
+                return
+            if kind == _ABORT:
+                session.failed = True
+                self._retire(session)
+                return
+            if kind != _HEARTBEAT or (session.ready.is_set() and session.assembly is None):
+                session.last_seen = monotonic()
+            if kind == _HEARTBEAT:
                 return
             if kind == _READY and self._handler is not None:
                 session.ready.set()
@@ -288,8 +326,7 @@ class NixlPayloadTransfer(PayloadTransfer):
                 session.worker = asyncio.create_task(self._track(self._serve(session)))
         except Exception:
             if session is not None and session.peer == peer:
-                session.failed = True
-                session.assembly = None
+                self._fail(session)
             logger.exception("invalid NIXL notification from %s", peer)
 
     @staticmethod
@@ -309,7 +346,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         except asyncio.CancelledError:
             raise
         except Exception:
-            session.failed = True
+            self._fail(session)
             logger.exception("NIXL storage session failed")
 
     async def _serve_one(self, session, command):
@@ -421,10 +458,10 @@ class NixlPayloadTransfer(PayloadTransfer):
             except (StorageRejected, ReadStopped):
                 raise
             except asyncio.TimeoutError as exc:
-                session.failed = True
+                self._fail(session)
                 raise TransferTimeout("NIXL payload request timed out") from exc
             except Exception as exc:
-                session.failed = True
+                self._fail(session)
                 raise TransferError(f"NIXL payload request failed: {exc}") from exc
 
     async def _release_remote(self, session):
@@ -433,11 +470,14 @@ class NixlPayloadTransfer(PayloadTransfer):
             raise TransferError("expected NIXL GET release acknowledgement")
 
     def _retire(self, session):
-        del self._sessions[session.id]
+        if self._sessions.pop(session.id, None) is None:
+            return
+        if session.worker and session.worker is not asyncio.current_task():
+            session.worker.cancel()
+        if session.bootstrap_response is not None and self.on_session_retired is not None:
+            self.on_session_retired(session.bootstrap_response)
         if not any(other.peer == session.peer for other in self._sessions.values()):
             self._native.retire_peer(session.peer)
-        if session.bootstrap_blob is not None and self.on_session_retired is not None:
-            self.on_session_retired(session.bootstrap_blob)
 
     async def _close_session(self, session):
         if session.failed or not session.ready.is_set():

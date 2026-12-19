@@ -153,6 +153,8 @@ class NixlNative:
         del self.regions[region.address]
 
     def retire_peer(self, peer):
+        if self.busy(peer):
+            return
         self.agent.remove_remote_agent(peer)
         self.remote_sources.pop(peer, None)
         self.connections.pop(peer, None)
