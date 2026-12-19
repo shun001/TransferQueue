@@ -33,7 +33,7 @@ from transfer_queue.storage.payload_transfer.base import (
 )
 from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import exchange_payload_bootstrap
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
-from transfer_queue.storage.payload_transfer.nixl.native import NixlNative, agent_name
+from transfer_queue.storage.payload_transfer.nixl.native import NixlNative, ReadStopped, agent_name
 from transfer_queue.storage.payload_transfer.nixl.protocol import (
     CHUNK_BYTES,
     MAX_CONTROL_BYTES,
@@ -318,7 +318,11 @@ class NixlPayloadTransfer(PayloadTransfer):
         header = RequestHeader(Operation(operation), params)
         data = None
         if header.operation != Operation.GET:
-            data, _ = await self._native.read(session.peer, offer, timeout=_TIMEOUT)
+            try:
+                data, _ = await self._native.read(session.peer, offer, timeout=_TIMEOUT)
+            except ReadStopped as exc:
+                await self._send(session, ("read_stopped", str(exc)))
+                return
             await self._send(session, ("read_done",))
         try:
             reply = await self._loop.run_in_executor(self._executor, self._handler, header, data)
@@ -328,7 +332,11 @@ class NixlPayloadTransfer(PayloadTransfer):
                 raise TransferError("expected NIXL rejection acknowledgement") from exc
             return
         if header.operation == Operation.GET:
-            region, offer = self._native.offer(session.peer, reply.payload)
+            try:
+                region, offer = self._native.offer(session.peer, reply.payload)
+            except Exception as exc:
+                await self._send(session, ("offer_failed", str(exc)))
+                return
             await self._send(session, ("offer", reply.meta, offer))
             if tuple(await self._receive(session)) != ("release",):
                 raise TransferError("expected NIXL GET release")
@@ -383,6 +391,9 @@ class NixlPayloadTransfer(PayloadTransfer):
                 result = await self._receive(session)
                 size = 0
                 if region is not None:
+                    if result[0] == "read_stopped":
+                        self._native.release_offer(region)
+                        raise ReadStopped(result[1])
                     if tuple(result) != ("read_done",):
                         raise TransferError("expected NIXL PUT/UPDATE READ completion")
                     size = offer[1]
@@ -394,16 +405,20 @@ class NixlPayloadTransfer(PayloadTransfer):
                     raise StorageRejected(fields[0], missing_key=fields[1])
                 if kind == "offer" and header.operation == Operation.GET:
                     meta, remote_offer = fields
-                    payload, size = await self._native.read(session.peer, remote_offer, timeout=_TIMEOUT)
-                    await self._send(session, ("release",))
-                    if tuple(await self._receive(session)) != ("released",):
-                        raise TransferError("expected NIXL GET release acknowledgement")
+                    try:
+                        payload, size = await self._native.read(session.peer, remote_offer, timeout=_TIMEOUT)
+                    except ReadStopped:
+                        await self._release_remote(session)
+                        raise
+                    await self._release_remote(session)
                     return PayloadReply(meta=meta, payload=payload, wire_bytes=size)
+                if kind == "offer_failed":
+                    raise ReadStopped(fields[0])
                 if kind == "result" and header.operation != Operation.GET:
                     await self._send(session, ("result_ack",))
                     return PayloadReply(meta=fields[0], wire_bytes=size)
                 raise TransferError("invalid NIXL storage response")
-            except StorageRejected:
+            except (StorageRejected, ReadStopped):
                 raise
             except asyncio.TimeoutError as exc:
                 session.failed = True
@@ -411,6 +426,11 @@ class NixlPayloadTransfer(PayloadTransfer):
             except Exception as exc:
                 session.failed = True
                 raise TransferError(f"NIXL payload request failed: {exc}") from exc
+
+    async def _release_remote(self, session):
+        await self._send(session, ("release",))
+        if tuple(await self._receive(session)) != ("released",):
+            raise TransferError("expected NIXL GET release acknowledgement")
 
     def _retire(self, session):
         del self._sessions[session.id]

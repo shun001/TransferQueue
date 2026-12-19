@@ -45,6 +45,10 @@ def agent_name(value):
     return value.decode() if isinstance(value, bytes) else value
 
 
+class ReadStopped(TransferError):
+    """This offer will not be accessed again, even though the read failed."""
+
+
 class NixlNative:
     def __init__(self):
         try:
@@ -138,6 +142,18 @@ class NixlNative:
                 self.free(region)
 
     async def read(self, peer, offer, *, timeout):
+        try:
+            region, size = self._prepare_read(peer, offer)
+        except Exception as exc:
+            raise ReadStopped(str(exc)) from exc
+        try:
+            return await self._transfer(peer, offer[0], region, size, timeout)
+        except Exception as exc:
+            if region.handle is None:
+                raise ReadStopped(str(exc)) from exc
+            raise
+
+    def _prepare_read(self, peer, offer):
         address, size, metadata = offer
         if type(address) is not int or address <= 0 or type(size) is not int or not 0 < size <= _MAX_NATIVE_BYTES:
             raise TransferError("invalid NIXL READ offer")
@@ -150,7 +166,9 @@ class NixlNative:
             known[address] = metadata
         elif known[address] != metadata:
             raise TransferError("NIXL source address changed its registration before peer retirement")
-        region = self._register(bytearray(size))
+        return self._register(bytearray(size)), size
+
+    async def _transfer(self, peer, address, region, size, timeout):
         try:
             local = self.agent.get_xfer_descs([(region.address, size, 0)], "DRAM")
             remote = self.agent.get_xfer_descs([(address, size, 0)], "DRAM")
