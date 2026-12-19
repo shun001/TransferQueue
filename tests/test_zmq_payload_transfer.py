@@ -45,8 +45,8 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     ZmqPayloadTransfer,
 )
-from transfer_queue.storage.payload_transfer import zmq as zmq_transfer
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER
+from transfer_queue.storage.payload_transfer.zmq import transfer as zmq_transfer
 from transfer_queue.storage.simple_storage import (
     SimpleStorageUnit,
     StorageUnitData,
