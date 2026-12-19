@@ -193,7 +193,6 @@ def test_timed_out_read_is_not_released_until_done():
             actions.append("deregister")
 
     native = NixlNative.__new__(NixlNative)
-    native.idle_direct = {}
     native.agent = Agent()
     region = Region(bytearray(16), 1, "registration", handle)
     native.regions = {1: region}
@@ -304,8 +303,7 @@ async def test_reconnect_beyond_session_budget(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("direct", [False, True])
-async def test_cancel_after_publish_protects_source(monkeypatch, direct):
+async def test_cancel_after_publish_drains_private_staging_before_shutdown(monkeypatch):
     from threading import Event
 
     from transfer_queue.storage.payload_transfer import TransferError
@@ -321,29 +319,16 @@ async def test_cancel_after_publish_protects_source(monkeypatch, direct):
             return await read(*args, **kwargs)
 
         monkeypatch.setattr(unit.payload_transfer._native, "read", delayed)
-        if direct:
-            offer = client._native.offer
-
-            def borrow(*args):
-                region, descriptor = offer(*args)
-                region.buffer = (memoryview(region.buffer),)
-                return region, descriptor
-
-            monkeypatch.setattr(client._native, "offer", borrow)
         x = torch.arange(8)
         put = RequestHeader(Operation.PUT, {"global_indexes": [0]})
         task = asyncio.create_task(client.request(peer, put, send={"x": [x]}))
         try:
             assert await asyncio.to_thread(started.wait, 5)
             task.cancel()
-            if direct:
-                await asyncio.sleep(0.01)
-                assert not task.done()
-                resume.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
             x.zero_()
-            assert len(client._leases) == (0 if direct else 1)
+            assert len(client._leases) == 1
         finally:
             resume.set()
         await asyncio.wait_for(asyncio.to_thread(client.shutdown), 5)
@@ -389,7 +374,6 @@ def test_registration_pressure_evicts_idle_not_active(monkeypatch):
             assert registration == "idle"
 
     native = NixlNative.__new__(NixlNative)
-    native.idle_direct = {}
     native.agent = Agent()
     active = Region(bytearray(4), 1, "active")
     idle = Region(bytearray(6), 2, "idle", source_key=("peer", 6))
@@ -480,49 +464,6 @@ async def test_parallel_gets_drain_before_update_and_later_reads(monkeypatch):
         await write
         assert (await last).payload["x"][0].item() == 2
         assert not fabric[2]
-
-
-def test_direct_offer_shares_registration_and_falls_back_on_gaps():
-    class Agent:
-        def register_memory(self, descriptors, kind, *, backends):
-            return descriptors
-
-        def get_partial_agent_metadata(self, registration, *, backends):
-            return b"key"
-
-        def deregister_memory(self, registration, *, backends):
-            released.append(registration)
-
-    released = []
-    native = NixlNative.__new__(NixlNative)
-    native.idle_direct = {}
-    native.agent = Agent()
-    native.regions, native.idle_sources, native.bytes = {}, {}, 0
-    x = torch.arange(24).reshape(3, 8)
-    rows = {"x": list(x)}
-    first, offer = native.offer("peer", rows)
-    assert first.direct and offer[:2] == (x.data_ptr(), x.nbytes)
-    second, other = native.offer("peer", {"x": [x]})
-    assert first is second and offer[3] == other[3]
-    assert native.bytes == x.nbytes
-    native.release_offer(first)
-    assert not released
-    native.release_offer(second)
-    again, cached = native.offer("peer", rows)
-    assert again is first and cached[3] == offer[3]
-    native.release_offer(again)
-    again.expires = 0
-    native.pending_reads = {}
-    native.reap_reads()
-    assert len(released) == 1 and native.bytes == 0
-    direct, _ = native.offer("peer", rows)
-    native.release_offer(direct)
-    native._reserve(2 * 1024**3)
-    assert not native.idle_direct and native.bytes == 0
-    packed, _ = native.offer("peer", {"x": [x[0], x[2]]})
-    assert not packed.direct
-    native.release_offer(packed)
-    native.close()
 
 
 @pytest.mark.asyncio

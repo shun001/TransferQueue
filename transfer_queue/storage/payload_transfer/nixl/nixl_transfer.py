@@ -529,31 +529,21 @@ class NixlPayloadTransfer(PayloadTransfer):
             raise ValueError("GET takes no send data and PUT/UPDATE require send data")
         staging_lock = Lock()
         cancelled = Event()
-        borrowed = Event()
         caller_loop = asyncio.get_running_loop()
-        future = self._submit(
-            self._request(peer_info.address, header, send, staging_lock, cancelled, borrowed, caller_loop)
-        )
+        future = self._submit(self._request(peer_info.address, header, send, staging_lock, cancelled, caller_loop))
         wrapped = asyncio.wrap_future(future)
         # Caller cancellation cannot revoke an exported buffer or cancel a shared handshake.
         wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         try:
             return await asyncio.shield(wrapped)
         except asyncio.CancelledError:
-            # A direct READ may still reference caller storage after publication.
+            # Wait only for local staging to finish. No native call may read caller
+            # memory once cancellation returns to the caller.
             with staging_lock:
                 cancelled.set()
-            if borrowed.is_set():
-                while not wrapped.done():
-                    try:
-                        await asyncio.shield(wrapped)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
             raise
 
-    async def _request(self, address, header, data, staging_lock, cancelled, borrowed, caller_loop):
+    async def _request(self, address, header, data, staging_lock, cancelled, caller_loop):
         requests = self._requests.setdefault(address.id, _PeerRequests())
         parallel = header.operation == Operation.GET and header.params.get("data_parser") is None
         async with requests.acquire(parallel) as slot:
@@ -571,8 +561,6 @@ class NixlPayloadTransfer(PayloadTransfer):
                 if self._closing.is_set():
                     raise TransferError("NIXL payload transfer is closing")
                 region, offer = self._native.offer(session.peer, data) if data is not None else (None, None)
-                if region is not None and region.direct:
-                    borrowed.set()
                 try:
                     session.request_id += 1
                     request_buffer = pack_message(
