@@ -126,7 +126,7 @@ async def running(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_nixl_reuses_bootstrap_for_fragmented_control_and_storage_requests(monkeypatch):
-    from transfer_queue.storage.payload_transfer.nixl import transfer as nixl
+    from transfer_queue.storage.payload_transfer.nixl import nixl_transfer as nixl
 
     caller_loop = asyncio.get_running_loop()
     exchange_rpc = nixl.exchange_payload_bootstrap
@@ -236,7 +236,7 @@ async def test_unused_offer_and_get_rejection_keep_session_healthy(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_lost_notifications_do_not_repeat_update(monkeypatch):
-    from transfer_queue.storage.payload_transfer.nixl import transfer as wire
+    from transfer_queue.storage.payload_transfer.nixl import nixl_transfer as wire
 
     async with running(monkeypatch) as (client, unit, peer, fabric):
         await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.ones(1)]})
@@ -268,6 +268,23 @@ async def test_lost_notifications_do_not_repeat_update(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_only_listener_owns_bootstrap_and_closes_it_before_native(monkeypatch):
+    async with running(monkeypatch) as (client, unit, peer, fabric):
+        assert client._bootstrap is None
+        listener = unit.payload_transfer
+        closed = []
+        original = listener._native.close
+
+        def close():
+            assert listener._bootstrap._closed
+            closed.append(True)
+            original()
+
+        monkeypatch.setattr(listener._native, "close", close)
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
 async def test_reconnect_beyond_session_budget(monkeypatch):
     async with running(monkeypatch) as (client, unit, peer, fabric):
 
@@ -278,7 +295,7 @@ async def test_reconnect_beyond_session_budget(monkeypatch):
             await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [1]})
             await asyncio.wrap_future(client._submit(retire()))
         assert not client._sessions
-        assert len(unit._payload_bootstrap._sessions) <= 1
+        assert len(unit.payload_transfer._bootstrap._sessions) <= 1
         assert not fabric[2]
 
 

@@ -34,7 +34,10 @@ from transfer_queue.storage.payload_transfer.base import (
     RequestHeader,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
-from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import exchange_payload_bootstrap
+from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import (
+    PayloadBootstrapServer,
+    exchange_payload_bootstrap,
+)
 from transfer_queue.storage.payload_transfer.nixl.native import NixlNative, ReadStopped, agent_name
 from transfer_queue.storage.payload_transfer.nixl.protocol import (
     CHUNK_BYTES,
@@ -107,6 +110,8 @@ class _PeerRequests:
 
 
 class NixlPayloadTransfer(PayloadTransfer):
+    snapshot_get_for_parser = True
+
     def __init__(self, *, owner_id, pool=None, native_factory=NixlNative):
         self.owner_id = owner_id
         self.pool = pool
@@ -116,7 +121,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         self._stopped = Future()
         self._native_factory = native_factory
         self._handler = None
-        self.on_session_retired = None
+        self._bootstrap: PayloadBootstrapServer | None = None
         self._executor = None
         self._sessions = {}
         self._leases = {}
@@ -224,9 +229,15 @@ class NixlPayloadTransfer(PayloadTransfer):
     def listen(self, *, handle, address=None):
         self._handler = handle
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tq-nixl-storage")
+        self._bootstrap = PayloadBootstrapServer(self._submit_bootstrap)
         return PayloadPeerInfo("nixl", address)
 
-    def submit_bootstrap(self, blob):
+    def handle_bootstrap(self, body):
+        if self._bootstrap is None:
+            raise ValueError("NIXL payload listener is not initialized")
+        return self._bootstrap.exchange(body)
+
+    def _submit_bootstrap(self, blob):
         return self._submit(self._accept_bootstrap(blob))
 
     async def _accept_bootstrap(self, blob):
@@ -620,8 +631,8 @@ class NixlPayloadTransfer(PayloadTransfer):
                 session.inbox.put_nowait(None)
         if session.worker and session.worker is not asyncio.current_task():
             session.worker.cancel()
-        if session.bootstrap_response is not None and self.on_session_retired is not None:
-            self.on_session_retired(session.bootstrap_response)
+        if session.bootstrap_response is not None and self._bootstrap is not None:
+            self._bootstrap.retire(session.bootstrap_response)
         self._retire_unused_peer(session.peer)
 
     def _retire_unused_peer(self, peer):
@@ -666,6 +677,9 @@ class NixlPayloadTransfer(PayloadTransfer):
         self._stop.set()
 
     def shutdown(self):
+        # Handshakes submit work under _admission and need the I/O loop to finish.
+        if self._bootstrap is not None:
+            self._bootstrap.shutdown()
         with self._admission:
             if self._closing.is_set():
                 return

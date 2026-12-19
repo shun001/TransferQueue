@@ -41,7 +41,9 @@ def envelope(blob=b"client-${unclosed}\x00"):
 @asynccontextmanager
 async def running(monkeypatch, server=None):
     monkeypatch.setattr("transfer_queue.storage.simple_storage.get_node_ip_address", lambda: "127.0.0.1")
-    unit = SimpleStorageUnit.__ray_metadata__.modified_class({}, payload_bootstrap=server)
+    unit = SimpleStorageUnit.__ray_metadata__.modified_class({})
+    if server is not None:
+        monkeypatch.setattr(unit.payload_transfer, "handle_bootstrap", server.exchange)
     context = zmq.asyncio.Context()
     pool = ZMQSocketPool(context, STORAGE_MANAGER_IDENTITY_PREFIX + uuid4().hex, "put_get_socket", timeout=2)
     try:
@@ -49,6 +51,8 @@ async def running(monkeypatch, server=None):
     finally:
         pool.close()
         context.destroy(linger=0)
+        if server is not None:
+            server.shutdown()
         unit.shutdown()
 
 

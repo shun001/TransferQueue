@@ -1,5 +1,9 @@
 # NIXL bootstrap：步骤 1 实现与验收
 
+## 当前实现
+
+下文保留第一阶段的设计和验收记录。当前 [NixlPayloadTransfer](../transfer_queue/storage/payload_transfer/nixl/nixl_transfer.py) 在 `listen()` 中创建握手服务，退役会话时清理对应记录，在停止 I/O 线程前等待已接收的握手完成。StorageUnit 经管理端口调用 `PayloadTransfer.handle_bootstrap()`，已移除早期的 `payload_bootstrap=` 构造参数。默认 ZMQ 后端拒绝该 RPC。
+
 ## 范围
 
 从 main 创建 `nixl-transfer`。本步骤实现现有 ZMQ 管理通道的握手基础设施，不启用 NIXL 数据后端，不实现 READY、notification 业务控制或 READ。默认 ZMQ 的数据协议与 PayloadTransfer 公共接口不变。

@@ -65,7 +65,6 @@ from transfer_queue.storage.payload_transfer import (
     ZmqPayloadTransfer,
     create_payload_transfer,
 )
-from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import PayloadBootstrapServer
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER as KEY_NOT_FOUND_MARKER
 from transfer_queue.utils import compact_pickle
 from transfer_queue.utils.affinity_utils import (
@@ -951,7 +950,7 @@ class SimpleStorageUnit:
     _arrivals_by_op: dict[str, int] = {}
     _accept_probe = None
 
-    def __init__(self, config: dict[str, Any], *, payload_bootstrap: PayloadBootstrapServer | None = None):
+    def __init__(self, config: dict[str, Any]):
         """Initialize a SimpleStorageUnit from the SimpleStorage config.
 
         Args:
@@ -1007,16 +1006,15 @@ class SimpleStorageUnit:
         self._perf_monitor = IntervalPerfMonitor(caller_name=self.storage_unit_id)
 
         self.payload_transfer = create_payload_transfer(config, owner_id=self.storage_unit_id)
-        self._payload_bootstrap = payload_bootstrap
-        snapshot_get = config.get("payload_backend", "zmq") == "nixl"
-        if snapshot_get:
-            self._payload_bootstrap = PayloadBootstrapServer(self.payload_transfer.submit_bootstrap)
-            self.payload_transfer.on_session_retired = self._payload_bootstrap.retire
         self._init_zmq_socket()
         self.payload_peer_info = self.payload_transfer.listen(
             address=self.zmq_server_info,
             # The finalizer retains the transfer, so its handler must not retain this unit.
-            handle=partial(type(self)._handle_payload, weakref.proxy(self), snapshot_get=snapshot_get),
+            handle=partial(
+                type(self)._handle_payload,
+                weakref.proxy(self),
+                snapshot_get=self.payload_transfer.snapshot_get_for_parser,
+            ),
         )
         self._start_process_put_get()
 
@@ -1031,7 +1029,6 @@ class SimpleStorageUnit:
             self._accept_probe,
             self.storage_data,
             self.payload_transfer,
-            self._payload_bootstrap,
         )
 
     def _init_affinity(self, config: dict[str, Any]) -> LocalAffinityPlan | None:
@@ -1378,10 +1375,7 @@ class SimpleStorageUnit:
     def _handle_payload_bootstrap(self, request: ZMQMessage) -> ZMQMessage:
         """Dispatch opaque connection metadata without entering the storage handler."""
         try:
-            bootstrap = self._payload_bootstrap
-            if bootstrap is None:
-                raise ValueError("payload backend does not support bootstrap")
-            body = {"blob": bootstrap.exchange(request.body)}
+            body = {"blob": self.payload_transfer.handle_bootstrap(request.body)}
             response_type = ZMQRequestType.PAYLOAD_BOOTSTRAP_RESPONSE
         except Exception as exc:
             body = {"message": str(exc), "transient": isinstance(exc, (TimeoutError, FutureTimeoutError))}
@@ -1649,15 +1643,12 @@ class SimpleStorageUnit:
         accept_probe: "AcceptQueueProbe | None" = None,
         storage_data: StorageUnitData | None = None,
         payload_transfer: PayloadTransfer | None = None,
-        payload_bootstrap: PayloadBootstrapServer | None = None,
     ) -> None:
         """Clean up resources on garbage collection."""
         logger.info("Shutting down SimpleStorageUnit resources...")
 
         # A transport may need the worker to finish or reject admitted work.
         # Leave it running until the transport has drained its callbacks.
-        if payload_bootstrap is not None:
-            payload_bootstrap.shutdown()
         payload_error = None
         if payload_transfer is not None:
             try:
