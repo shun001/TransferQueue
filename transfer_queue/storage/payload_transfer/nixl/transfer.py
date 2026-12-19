@@ -70,6 +70,8 @@ class Session:
     bootstrap_response: bytes | None = None
     last_seen: float = field(default_factory=monotonic)
     processing: bool = False
+    request_id: int = 0
+    waiting_ack: tuple | None = None
 
 
 class NixlPayloadTransfer(PayloadTransfer):
@@ -181,7 +183,9 @@ class NixlPayloadTransfer(PayloadTransfer):
     async def _accept_bootstrap(self, blob):
         if len(self._sessions) >= _MAX_SESSIONS:
             raise TransferError("NIXL session limit reached")
-        name, metadata = msgpack.unpackb(blob)
+        version, name, metadata = msgpack.unpackb(blob)
+        if version != 2:
+            raise TransferError("unsupported NIXL payload protocol")
         if not isinstance(name, str) or not isinstance(metadata, bytes):
             raise ValueError("invalid NIXL connection metadata")
         self._load_connection(name, metadata)
@@ -202,7 +206,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         if len(self._sessions) >= _MAX_SESSIONS:
             raise TransferError("NIXL session limit reached")
         metadata = self._native.connection_metadata()
-        request = msgpack.packb((self._native.name, metadata), use_bin_type=True)
+        request = msgpack.packb((2, self._native.name, metadata), use_bin_type=True)
         handshake_id = uuid4().hex
         for attempt in range(2):
             try:
@@ -247,26 +251,39 @@ class NixlPayloadTransfer(PayloadTransfer):
         self._native.agent.send_notif(session.peer, packet(session.id, message, kind, offset, size, payload))
 
     async def _send(self, session, body):
-        await self._send_buffer(session, pack_message(body, MAX_CONTROL_BYTES))
+        await self._send_buffer(session, pack_message((session.request_id, body), MAX_CONTROL_BYTES))
 
     async def _send_buffer(self, session, buffer):
         session.next_message += 1
         message = session.next_message
         size = len(buffer)
         if size <= CHUNK_BYTES:
-            self._notify(session, message, _SMALL, size=size, payload=bytes(buffer))
-            await self._expect_ack(session, message, _DELIVERED)
+            await self._deliver(session, message, _SMALL, 0, size, bytes(buffer))
             return
-        self._notify(session, message, _START, size=size)
-        await self._expect_ack(session, message, size)
+        await self._deliver(session, message, _START, 0, size, b"")
         for offset in range(0, size, CHUNK_BYTES):
-            self._notify(session, message, _CHUNK, offset, size, bytes(buffer[offset : offset + CHUNK_BYTES]))
-            await self._expect_ack(session, message, offset)
+            await self._deliver(session, message, _CHUNK, offset, size, bytes(buffer[offset : offset + CHUNK_BYTES]))
 
-    @staticmethod
-    async def _expect_ack(session, message, offset):
-        if await asyncio.wait_for(session.ack.get(), _TIMEOUT) != (message, offset):
-            raise TransferError("unexpected NIXL fragment acknowledgement")
+    async def _deliver(self, session, message, kind, offset, size, payload):
+        # The encoded fragment is the retransmission cache. Keep the same
+        # message ID so a lost RESULT or ACK never re-enters the handler.
+        token = _DELIVERED if kind == _SMALL else size if kind == _START else offset
+        session.waiting_ack = (message, token)
+        deadline = monotonic() + _TIMEOUT
+        try:
+            while not session.failed:
+                self._notify(session, message, kind, offset, size, payload)
+                try:
+                    await asyncio.wait_for(session.ack.get(), min(0.5, _TIMEOUT / 3))
+                    if session.failed:
+                        break
+                    return
+                except asyncio.TimeoutError:
+                    if monotonic() >= deadline:
+                        raise
+            raise TransferError("NIXL session retired during delivery")
+        finally:
+            session.waiting_ack = None
 
     def _receive_packet(self, peer, raw):
         session = None
@@ -293,13 +310,19 @@ class NixlPayloadTransfer(PayloadTransfer):
             if not session.ready.is_set():
                 return
             if kind == _ACK:
-                session.ack.put_nowait((message, offset))
+                if session.waiting_ack == (message, offset) and session.ack.empty():
+                    session.ack.put_nowait(True)
                 return
             if message <= session.received:
+                if message == session.received and kind in (_SMALL, _CHUNK):
+                    self._notify(session, message, _ACK, offset=_DELIVERED if kind == _SMALL else offset)
                 return
             if message != session.received + 1:
                 raise TransferError("out of sequence NIXL control message")
             if kind == _START:
+                if session.assembly is not None and session.assembly.size == size:
+                    self._notify(session, message, _ACK, offset=size)
+                    return
                 used = sum(s.assembly.size for s in self._sessions.values() if s.assembly is not None)
                 if session.assembly is not None or used + size > _MAX_ASSEMBLY_BYTES:
                     raise TransferError("NIXL reassembly budget exhausted")
@@ -331,18 +354,29 @@ class NixlPayloadTransfer(PayloadTransfer):
 
     @staticmethod
     async def _receive(session):
-        return unpack_message(await asyncio.wait_for(session.inbox.get(), _TIMEOUT))
+        raw = await asyncio.wait_for(session.inbox.get(), _TIMEOUT)
+        if raw is None:
+            raise TransferError("NIXL session retired while awaiting response")
+        request_id, body = unpack_message(raw)
+        if request_id != session.request_id:
+            raise TransferError("NIXL response belongs to another request")
+        return body
 
     async def _serve(self, session):
         try:
             while not self._closing.is_set():
-                command = unpack_message(await session.inbox.get())
+                request_id, command = unpack_message(await session.inbox.get())
+                if request_id <= session.request_id:
+                    continue
+                session.request_id = request_id
+                session.processing = True
                 if tuple(command) == ("close",):
                     await self._send(session, ("closed",))
                     self._retire(session)
                     return
                 await self._serve_one(session, command)
                 del command
+                session.processing = False
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -418,7 +452,8 @@ class NixlPayloadTransfer(PayloadTransfer):
                     return None
                 region, offer = self._native.offer(session.peer, data) if data is not None else (None, None)
                 try:
-                    request_buffer = pack_message((header.operation.value, header.params, offer), MAX_CONTROL_BYTES)
+                    session.request_id += 1
+                    request_buffer = pack_message((session.request_id, (header.operation.value, header.params, offer)), MAX_CONTROL_BYTES)
                 except Exception:
                     if region is not None:
                         self._native.release_offer(region)
@@ -459,10 +494,12 @@ class NixlPayloadTransfer(PayloadTransfer):
                 raise
             except asyncio.TimeoutError as exc:
                 self._fail(session)
+                if header.operation == Operation.UPDATE:
+                    raise TransferError(f"NIXL UPDATE {session.request_id} outcome unknown after timeout") from exc
                 raise TransferTimeout("NIXL payload request timed out") from exc
             except Exception as exc:
                 self._fail(session)
-                raise TransferError(f"NIXL payload request failed: {exc}") from exc
+                raise TransferError(f"NIXL payload request {session.request_id} failed: {exc}") from exc
 
     async def _release_remote(self, session):
         await self._send(session, ("release",))
@@ -472,6 +509,11 @@ class NixlPayloadTransfer(PayloadTransfer):
     def _retire(self, session):
         if self._sessions.pop(session.id, None) is None:
             return
+        if session.failed:
+            if session.ack.empty():
+                session.ack.put_nowait(False)
+            if session.inbox.empty():
+                session.inbox.put_nowait(None)
         if session.worker and session.worker is not asyncio.current_task():
             session.worker.cancel()
         if session.bootstrap_response is not None and self.on_session_retired is not None:
@@ -483,6 +525,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         if session.failed or not session.ready.is_set():
             return
         try:
+            session.request_id += 1
             await self._send(session, ("close",))
             if tuple(await self._receive(session)) == ("closed",):
                 self._retire(session)
