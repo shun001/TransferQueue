@@ -240,11 +240,14 @@ async def test_lost_notifications_do_not_repeat_update(monkeypatch):
 
     async with running(monkeypatch) as (client, unit, peer, fabric):
         await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.ones(1)]})
-        dropped = {"read_done", "result", "result_ack", "release", "released"}
+        dropped = {"result", "offer", wire._RELEASE, wire._ACK}
         original = FakeNative.send_notif
 
         def lose_once(self, peer, raw):
             _, _, kind, _, _, body = wire.parse_packet(raw)
+            if kind in dropped:
+                dropped.remove(kind)
+                return
             if kind == wire._SMALL:
                 _, cmd = unpack_message(body)
                 if cmd[0] in dropped:

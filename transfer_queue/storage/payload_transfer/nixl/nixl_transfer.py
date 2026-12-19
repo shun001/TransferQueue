@@ -52,12 +52,13 @@ from transfer_queue.utils.zmq_utils import ZMQServerInfo
 
 logger = logging.getLogger(__name__)
 
-_READY, _READY_ACK, _SMALL, _START, _CHUNK, _ACK, _HEARTBEAT, _ABORT, _LATE_DONE = range(9)
+_READY, _READY_ACK, _SMALL, _START, _CHUNK, _ACK, _HEARTBEAT, _ABORT, _LATE_DONE, _RELEASE = range(10)
 _FAST_POLL_SECONDS = 0.002
 _TIMEOUT = 30
 _MAX_SESSIONS = 128
 _MAX_ASSEMBLY_BYTES = 32 * 1024 * 1024
 _DELIVERED = 2**32 - 1
+_RELEASED = _DELIVERED - 1
 
 
 @dataclass
@@ -244,7 +245,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         if len(self._sessions) >= _MAX_SESSIONS:
             raise TransferError("NIXL session limit reached")
         version, name, metadata = msgpack.unpackb(blob)
-        if version != 2:
+        if version != 3:
             raise TransferError("unsupported NIXL payload protocol")
         if not isinstance(name, str) or not isinstance(metadata, bytes):
             raise ValueError("invalid NIXL connection metadata")
@@ -268,7 +269,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         if len(self._sessions) >= _MAX_SESSIONS:
             raise TransferError("NIXL session limit reached")
         metadata = self._native.connection_metadata()
-        request = msgpack.packb((2, self._native.name, metadata), use_bin_type=True)
+        request = msgpack.packb((3, self._native.name, metadata), use_bin_type=True)
         handshake_id = uuid4().hex
         for attempt in range(2):
             try:
@@ -339,7 +340,7 @@ class NixlPayloadTransfer(PayloadTransfer):
     async def _deliver(self, session, message, kind, offset, size, payload):
         # The encoded fragment is the retransmission cache. Keep the same
         # message ID so a lost RESULT or ACK never re-enters the handler.
-        token = _DELIVERED if kind == _SMALL else size if kind == _START else offset
+        token = {_SMALL: _DELIVERED, _RELEASE: _RELEASED, _START: size}.get(kind, offset)
         session.waiting_ack = (message, token)
         deadline = monotonic() + _TIMEOUT
         try:
@@ -387,6 +388,14 @@ class NixlPayloadTransfer(PayloadTransfer):
                 return
             if not session.ready.is_set():
                 return
+            if kind == _RELEASE and self._handler is not None:
+                # The READ is complete. Duplicate releases must only ACK the
+                # original lease, even if a later GET reuses its address.
+                if (peer, sid, message) in self._leases:
+                    region = self._leases.pop((peer, sid, message))
+                    self._native.release_offer(region)
+                self._notify(session, message, _ACK, offset=_RELEASED)
+                return
             if kind == _ACK:
                 if session.waiting_ack == (message, offset) and session.ack.empty():
                     session.waiting_ack = None
@@ -422,8 +431,14 @@ class NixlPayloadTransfer(PayloadTransfer):
                 raise TransferError("invalid NIXL control packet")
             session.received = message
             session.inbox.put_nowait(body)
-            if kind == _SMALL:
-                self._notify(session, message, _ACK, offset=_DELIVERED)
+            # One outstanding RPC per session. Its next response also
+            # confirms delivery of a small request. Retries still get ACKs.
+            if self._handler is None:
+                if session.waiting_ack == (session.next_message, _DELIVERED):
+                    session.waiting_ack = None
+                    session.ack.put_nowait(True)
+                if kind == _SMALL:
+                    self._notify(session, message, _ACK, offset=_DELIVERED)
             if self._handler is not None and session.worker is None and not self._closing.is_set():
                 session.worker = asyncio.create_task(self._track(self._serve(session)))
         except Exception:
@@ -484,7 +499,6 @@ class NixlPayloadTransfer(PayloadTransfer):
             except ReadStopped as exc:
                 await self._send(session, ("read_stopped", str(exc)))
                 return
-            await self._send(session, ("read_done",))
         # The executor could start an in-place UPDATE as soon as the
         # handler returns. Extend serialization through the GET copy only.
         try:
@@ -494,8 +508,6 @@ class NixlPayloadTransfer(PayloadTransfer):
                     region, offer = self._native.offer(session.peer, reply.payload)
         except StorageRejected as exc:
             await self._send(session, ("rejected", str(exc), exc.missing_key))
-            if tuple(await self._receive(session)) != ("result_ack",):
-                raise TransferError("expected NIXL rejection acknowledgement") from exc
             return
         except Exception as exc:
             if header.operation != Operation.GET:
@@ -510,14 +522,9 @@ class NixlPayloadTransfer(PayloadTransfer):
                 raise
             self._publish(session, region)
             await self._send_buffer(session, buffer)
-            if tuple(await self._receive(session)) != ("release",):
-                raise TransferError("expected NIXL GET release")
-            self._unpublish(session)
-            await self._send(session, ("released",))
         else:
+            # A terminal result (including rejection) proves READ completion.
             await self._send(session, ("result", reply.meta))
-            if tuple(await self._receive(session)) != ("result_ack",):
-                raise TransferError("expected NIXL result acknowledgement")
 
     async def request(self, peer_info, header, *, send=None):
         if self.pool is None or peer_info.backend != "nixl" or not isinstance(peer_info.address, ZMQServerInfo):
@@ -577,14 +584,12 @@ class NixlPayloadTransfer(PayloadTransfer):
                     if result[0] == "read_stopped":
                         self._unpublish(session)
                         raise ReadStopped(result[1])
-                    if tuple(result) != ("read_done",):
+                    if result[0] not in ("result", "rejected"):
                         raise TransferError("expected NIXL PUT/UPDATE READ completion")
                     size = offer[1]
                     self._unpublish(session)
-                    result = await self._receive(session)
                 kind, *fields = result
                 if kind == "rejected":
-                    await self._send(session, ("result_ack",))
                     raise StorageRejected(fields[0], missing_key=fields[1])
                 if kind == "offer" and header.operation == Operation.GET:
                     meta, remote_offer = fields
@@ -600,7 +605,6 @@ class NixlPayloadTransfer(PayloadTransfer):
                 if kind == "offer_failed":
                     raise ReadStopped(fields[0])
                 if kind == "result" and header.operation != Operation.GET:
-                    await self._send(session, ("result_ack",))
                     return PayloadReply(meta=fields[0], wire_bytes=size)
                 raise TransferError("invalid NIXL storage response")
             except (StorageRejected, ReadStopped):
@@ -617,9 +621,7 @@ class NixlPayloadTransfer(PayloadTransfer):
                 raise TransferError(f"NIXL payload request {session.request_id} failed: {exc}") from exc
 
     async def _release_remote(self, session):
-        await self._send(session, ("release",))
-        if tuple(await self._receive(session)) != ("released",):
-            raise TransferError("expected NIXL GET release acknowledgement")
+        await self._deliver(session, session.request_id, _RELEASE, 0, 0, b"")
 
     def _retire(self, session):
         if self._sessions.pop(session.id, None) is None:
