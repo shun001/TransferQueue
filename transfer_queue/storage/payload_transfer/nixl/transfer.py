@@ -18,6 +18,7 @@
 import asyncio
 import logging
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
@@ -75,6 +76,36 @@ class Session:
     waiting_ack: tuple | None = None
 
 
+_MAX_PARALLEL_GETS = 4
+
+
+class _PeerRequests:
+    """Concurrent plain GETs, with ordered barriers for writes and user callbacks."""
+
+    def __init__(self):
+        self.queue = asyncio.Lock()
+        self.changed = asyncio.Event()
+        self.active = set()
+        self.exclusive = False
+
+    @asynccontextmanager
+    async def acquire(self, parallel):
+        # Only the queue head waits for slots. A queued UPDATE therefore
+        # cannot be overtaken by later GETs while earlier READs drain.
+        async with self.queue:
+            while self.active and (not parallel or self.exclusive or len(self.active) >= _MAX_PARALLEL_GETS):
+                self.changed.clear()
+                await self.changed.wait()
+            self.exclusive = not parallel
+            slot = next(i for i in range(_MAX_PARALLEL_GETS) if i not in self.active)
+            self.active.add(slot)
+        try:
+            yield slot
+        finally:
+            self.active.remove(slot)
+            self.changed.set()
+
+
 class NixlPayloadTransfer(PayloadTransfer):
     def __init__(self, *, owner_id, pool=None, native_factory=NixlNative):
         self.owner_id = owner_id
@@ -90,7 +121,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         self._sessions = {}
         self._leases = {}
         self._clients = {}
-        self._client_locks = {}
+        self._requests = {}
         self._tasks = set()
         self._thread = Thread(target=self._run, name="tq-nixl-io", daemon=True)
         self._thread.start()
@@ -222,7 +253,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         if self._native.load(metadata) != name:
             raise TransferError("NIXL bootstrap agent identity mismatch")
 
-    async def _connect(self, address, caller_loop):
+    async def _connect(self, address, caller_loop, key):
         if len(self._sessions) >= _MAX_SESSIONS:
             raise TransferError("NIXL session limit reached")
         metadata = self._native.connection_metadata()
@@ -256,7 +287,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         self._load_connection(name, remote_md)
         session = Session(name, session_id)
         self._sessions[session.id] = session
-        self._clients[address.id] = session
+        self._clients[key] = session
         for attempt in range(3):
             try:
                 self._notify(session, 0, _READY)
@@ -499,15 +530,17 @@ class NixlPayloadTransfer(PayloadTransfer):
             raise
 
     async def _request(self, address, header, data, staging_lock, cancelled, caller_loop):
-        lock = self._client_locks.setdefault(address.id, asyncio.Lock())
-        async with lock:
+        requests = self._requests.setdefault(address.id, _PeerRequests())
+        parallel = header.operation == Operation.GET and header.params.get("data_parser") is None
+        async with requests.acquire(parallel) as slot:
+            key = (address.id, slot)
             if cancelled.is_set():
                 return None
             if self._closing.is_set():
                 raise TransferError("NIXL payload transfer is closing")
-            session = self._clients.get(address.id)
+            session = self._clients.get(key)
             if session is None or session.failed:
-                session = await self._connect(address, caller_loop)
+                session = await self._connect(address, caller_loop, key)
             with staging_lock:
                 if cancelled.is_set():
                     return None
@@ -613,7 +646,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         deadline = self._loop.time() + _TIMEOUT
         while (
             self._native.regions
-            or any(lock.locked() for lock in self._client_locks.values())
+            or any(requests.active for requests in self._requests.values())
             or any(session.processing for session in self._sessions.values())
         ):
             if self._loop.time() >= deadline:
@@ -622,7 +655,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         if (
             self.pool is not None
             and not self._native.regions
-            and not any(lock.locked() for lock in self._client_locks.values())
+            and not any(requests.active for requests in self._requests.values())
         ):
             try:
                 await asyncio.wait_for(

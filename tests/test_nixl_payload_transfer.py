@@ -272,7 +272,7 @@ async def test_reconnect_beyond_session_budget(monkeypatch):
     async with running(monkeypatch) as (client, unit, peer, fabric):
 
         async def retire():
-            client._fail(client._clients[peer.address.id])
+            client._fail(client._clients[peer.address.id, 0])
 
         for _ in range(130):
             await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [1]})
@@ -391,3 +391,52 @@ async def test_plain_get_stages_storage_once_and_parser_cannot_mutate_it(monkeyp
         assert not parsed.payload["x"][0].any()
         plain.payload["x"][0].zero_()
         torch.testing.assert_close(stored, torch.arange(4))
+
+
+@pytest.mark.asyncio
+async def test_parallel_gets_drain_before_update_and_later_reads(monkeypatch):
+    from threading import Event
+
+    async with running(monkeypatch) as (client, unit, peer, fabric):
+        params = {"global_indexes": [0]}
+        await client.request(peer, RequestHeader(Operation.PUT, params), send={"x": [torch.ones(1)]})
+        get = RequestHeader(Operation.GET, dict(params, fields=["x"]))
+        update = RequestHeader(
+            Operation.UPDATE,
+            dict(
+                params,
+                merge_fn=lambda a, b: a.add_(b),
+                merge_plan={"x": {"held": [True], "dtype": torch.float32, "is_non_tensor": False}},
+            ),
+        )
+        ready, resume = Event(), Event()
+        original = client._native.read
+        active = 0
+
+        async def delayed(*args, **kwargs):
+            nonlocal active
+            active += 1
+            assert active <= 4
+            if active == 4:
+                ready.set()
+            try:
+                while not resume.is_set():
+                    await asyncio.sleep(0.001)
+                return await original(*args, **kwargs)
+            finally:
+                active -= 1
+
+        monkeypatch.setattr(client._native, "read", delayed)
+        readers = asyncio.gather(*(client.request(peer, get) for _ in range(4)))
+        try:
+            assert await asyncio.to_thread(ready.wait, 5)
+            write = asyncio.create_task(client.request(peer, update, send={"x": [torch.ones(1)]}))
+            last = asyncio.create_task(client.request(peer, get))
+            await asyncio.sleep(0.02)
+            assert not write.done() and not last.done()
+        finally:
+            resume.set()
+        assert all(r.payload["x"][0].item() == 1 for r in await readers)
+        await write
+        assert (await last).payload["x"][0].item() == 2
+        assert not fabric[2]

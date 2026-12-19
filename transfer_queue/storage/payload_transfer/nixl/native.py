@@ -167,7 +167,7 @@ class NixlNative:
 
     async def read(self, peer, offer, *, timeout, lease=None):
         try:
-            region, size = self._prepare_read(peer, offer)
+            region, size = await self._prepare_read(peer, offer, timeout)
             region.lease = lease
         except Exception as exc:
             raise ReadStopped(str(exc)) from exc
@@ -178,11 +178,10 @@ class NixlNative:
                 raise ReadStopped(str(exc)) from exc
             raise
 
-    def _prepare_read(self, peer, offer):
+    async def _prepare_read(self, peer, offer, timeout):
         address, size, metadata, generation = offer
         if type(address) is not int or address <= 0 or type(size) is not int or size <= 0:
             raise TransferError("invalid NIXL READ offer")
-        self._reserve(size)
         known = self.remote_sources.setdefault(peer, {})
         identity = (size, generation)
         if known.get(address) != identity:
@@ -190,8 +189,11 @@ class NixlNative:
             # invalidate an endpoint while a transfer still depends on it.
             overlap = any(a < address + size and address < a + length for a, (length, _) in known.items())
             if overlap or len(known) >= 128:
-                if self.busy(peer):
-                    raise TransferError("NIXL peer still has outstanding transfers")
+                deadline = monotonic() + timeout / 2
+                while self.busy(peer):
+                    if monotonic() >= deadline:
+                        raise TransferError("NIXL peer still has outstanding transfers")
+                    await asyncio.sleep(0.001)
                 self.agent.remove_remote_agent(peer)
                 known.clear()
                 if self.load(self.connections[peer]) != peer:
@@ -199,6 +201,7 @@ class NixlNative:
             if self.load(metadata) != peer:
                 raise TransferError("NIXL READ metadata belongs to a different peer")
             known[address] = identity
+        self._reserve(size)
         region = self._register(bytearray(size))
         region.reader_peer = peer
         return region, size
