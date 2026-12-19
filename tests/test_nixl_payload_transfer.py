@@ -25,8 +25,8 @@ import torch
 import zmq.asyncio
 
 from transfer_queue.storage.payload_transfer import Operation, PayloadReply, RequestHeader, StorageRejected
-from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import PayloadBootstrapServer
 from transfer_queue.storage.payload_transfer.nixl import NixlPayloadTransfer
+from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import PayloadBootstrapServer
 from transfer_queue.storage.payload_transfer.nixl.native import NixlNative, Region
 from transfer_queue.storage.payload_transfer.nixl.protocol import pack_message, unpack_message
 from transfer_queue.storage.simple_storage import SimpleStorageUnit
@@ -72,7 +72,7 @@ class FakeNative:
             memory[address] = buffer
         return region, (str(address), len(buffer), b"")
 
-    async def read(self, peer, offer, *, timeout):
+    async def read(self, peer, offer, *, timeout, lease=None):
         assert get_ident() == self.owner
         lock, _, memory = self.fabric
         with lock:

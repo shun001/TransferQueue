@@ -32,8 +32,8 @@ from transfer_queue.storage.payload_transfer.base import (
     PayloadTransfer,
     RequestHeader,
 )
-from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import exchange_payload_bootstrap
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
+from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import exchange_payload_bootstrap
 from transfer_queue.storage.payload_transfer.nixl.native import NixlNative, ReadStopped, agent_name
 from transfer_queue.storage.payload_transfer.nixl.protocol import (
     CHUNK_BYTES,
@@ -48,7 +48,7 @@ from transfer_queue.utils.zmq_utils import ZMQServerInfo
 
 logger = logging.getLogger(__name__)
 
-_READY, _READY_ACK, _SMALL, _START, _CHUNK, _ACK, _HEARTBEAT, _ABORT = range(8)
+_READY, _READY_ACK, _SMALL, _START, _CHUNK, _ACK, _HEARTBEAT, _ABORT, _LATE_DONE = range(9)
 _TIMEOUT = 30
 _MAX_SESSIONS = 128
 _MAX_ASSEMBLY_BYTES = 32 * 1024 * 1024
@@ -87,6 +87,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         self.on_session_retired = None
         self._executor = None
         self._sessions = {}
+        self._leases = {}
         self._clients = {}
         self._client_locks = {}
         self._tasks = set()
@@ -112,7 +113,12 @@ class NixlPayloadTransfer(PayloadTransfer):
         next_check = monotonic() + 5
         try:
             while not self._stop.is_set():
-                self._native.reap_reads()
+                for peer, sid, request_id in self._native.reap_reads() or ():
+                    try:
+                        self._native.agent.send_notif(peer, packet(sid, request_id, _LATE_DONE))
+                        self._retire_unused_peer(peer)
+                    except Exception:
+                        logger.warning("Unable to report late NIXL READ completion", exc_info=True)
                 if monotonic() >= next_check:
                     self._check_sessions()
                     next_check = monotonic() + 5
@@ -191,7 +197,9 @@ class NixlPayloadTransfer(PayloadTransfer):
         self._load_connection(name, metadata)
         session = Session(name, uuid4().bytes)
         self._sessions[session.id] = session
-        session.bootstrap_response = msgpack.packb((self._native.name, session.id, self._native.connection_metadata()), use_bin_type=True)
+        session.bootstrap_response = msgpack.packb(
+            (self._native.name, session.id, self._native.connection_metadata()), use_bin_type=True
+        )
         return session.bootstrap_response
 
     def _load_connection(self, name, metadata):
@@ -289,6 +297,12 @@ class NixlPayloadTransfer(PayloadTransfer):
         session = None
         try:
             sid, message, kind, offset, size, body = parse_packet(raw)
+            if kind == _LATE_DONE:
+                region = self._leases.pop((peer, sid, message), None)
+                if region is not None:
+                    self._native.release_offer(region)
+                    self._retire_unused_peer(peer)
+                return
             session = self._sessions.get(sid)
             if session is None or session.peer != peer or session.failed:
                 return
@@ -311,6 +325,7 @@ class NixlPayloadTransfer(PayloadTransfer):
                 return
             if kind == _ACK:
                 if session.waiting_ack == (message, offset) and session.ack.empty():
+                    session.waiting_ack = None
                     session.ack.put_nowait(True)
                 return
             if message <= session.received:
@@ -383,6 +398,15 @@ class NixlPayloadTransfer(PayloadTransfer):
             self._fail(session)
             logger.exception("NIXL storage session failed")
 
+    def _publish(self, session, region):
+        # Exactly one side exports one buffer per RPC. A late completion
+        # must never release a later use of the same virtual address.
+        self._leases[session.peer, session.id, session.request_id] = region
+
+    def _unpublish(self, session):
+        region = self._leases.pop((session.peer, session.id, session.request_id))
+        self._native.release_offer(region)
+
     async def _serve_one(self, session, command):
         # Do not retain snapshots and input buffers in an idle session worker.
         operation, params, offer = command
@@ -390,7 +414,9 @@ class NixlPayloadTransfer(PayloadTransfer):
         data = None
         if header.operation != Operation.GET:
             try:
-                data, _ = await self._native.read(session.peer, offer, timeout=_TIMEOUT)
+                data, _ = await self._native.read(
+                    session.peer, offer, timeout=_TIMEOUT, lease=(session.id, session.request_id)
+                )
             except ReadStopped as exc:
                 await self._send(session, ("read_stopped", str(exc)))
                 return
@@ -408,10 +434,16 @@ class NixlPayloadTransfer(PayloadTransfer):
             except Exception as exc:
                 await self._send(session, ("offer_failed", str(exc)))
                 return
-            await self._send(session, ("offer", reply.meta, offer))
+            try:
+                buffer = pack_message((session.request_id, ("offer", reply.meta, offer)), MAX_CONTROL_BYTES)
+            except Exception:
+                self._native.release_offer(region)
+                raise
+            self._publish(session, region)
+            await self._send_buffer(session, buffer)
             if tuple(await self._receive(session)) != ("release",):
                 raise TransferError("expected NIXL GET release")
-            self._native.release_offer(region)
+            self._unpublish(session)
             await self._send(session, ("released",))
         else:
             await self._send(session, ("result", reply.meta))
@@ -442,6 +474,8 @@ class NixlPayloadTransfer(PayloadTransfer):
     async def _request(self, address, header, data, staging_lock, cancelled, caller_loop):
         lock = self._client_locks.setdefault(address.id, asyncio.Lock())
         async with lock:
+            if cancelled.is_set():
+                return None
             if self._closing.is_set():
                 raise TransferError("NIXL payload transfer is closing")
             session = self._clients.get(address.id)
@@ -450,26 +484,32 @@ class NixlPayloadTransfer(PayloadTransfer):
             with staging_lock:
                 if cancelled.is_set():
                     return None
+                if self._closing.is_set():
+                    raise TransferError("NIXL payload transfer is closing")
                 region, offer = self._native.offer(session.peer, data) if data is not None else (None, None)
                 try:
                     session.request_id += 1
-                    request_buffer = pack_message((session.request_id, (header.operation.value, header.params, offer)), MAX_CONTROL_BYTES)
+                    request_buffer = pack_message(
+                        (session.request_id, (header.operation.value, header.params, offer)), MAX_CONTROL_BYTES
+                    )
                 except Exception:
                     if region is not None:
                         self._native.release_offer(region)
                     raise
             try:
+                if region is not None:
+                    self._publish(session, region)
                 await self._send_buffer(session, request_buffer)
                 result = await self._receive(session)
                 size = 0
                 if region is not None:
                     if result[0] == "read_stopped":
-                        self._native.release_offer(region)
+                        self._unpublish(session)
                         raise ReadStopped(result[1])
                     if tuple(result) != ("read_done",):
                         raise TransferError("expected NIXL PUT/UPDATE READ completion")
                     size = offer[1]
-                    self._native.release_offer(region)
+                    self._unpublish(session)
                     result = await self._receive(session)
                 kind, *fields = result
                 if kind == "rejected":
@@ -478,7 +518,9 @@ class NixlPayloadTransfer(PayloadTransfer):
                 if kind == "offer" and header.operation == Operation.GET:
                     meta, remote_offer = fields
                     try:
-                        payload, size = await self._native.read(session.peer, remote_offer, timeout=_TIMEOUT)
+                        payload, size = await self._native.read(
+                            session.peer, remote_offer, timeout=_TIMEOUT, lease=(session.id, session.request_id)
+                        )
                     except ReadStopped:
                         await self._release_remote(session)
                         raise
@@ -518,8 +560,14 @@ class NixlPayloadTransfer(PayloadTransfer):
             session.worker.cancel()
         if session.bootstrap_response is not None and self.on_session_retired is not None:
             self.on_session_retired(session.bootstrap_response)
-        if not any(other.peer == session.peer for other in self._sessions.values()):
-            self._native.retire_peer(session.peer)
+        self._retire_unused_peer(session.peer)
+
+    def _retire_unused_peer(self, peer):
+        if not any(other.peer == peer for other in self._sessions.values()):
+            try:
+                self._native.retire_peer(peer)
+            except Exception:
+                logger.exception("Could not retire NIXL peer %s", peer)
 
     async def _close_session(self, session):
         if session.failed or not session.ready.is_set():
@@ -534,11 +582,19 @@ class NixlPayloadTransfer(PayloadTransfer):
 
     async def _drain(self):
         deadline = self._loop.time() + _TIMEOUT
-        while self._native.regions or any(lock.locked() for lock in self._client_locks.values()):
+        while (
+            self._native.regions
+            or any(lock.locked() for lock in self._client_locks.values())
+            or any(session.processing for session in self._sessions.values())
+        ):
             if self._loop.time() >= deadline:
                 break
             await asyncio.sleep(0.01)
-        if self.pool is not None and not self._native.regions:
+        if (
+            self.pool is not None
+            and not self._native.regions
+            and not any(lock.locked() for lock in self._client_locks.values())
+        ):
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*(self._close_session(session) for session in self._clients.values())), 2

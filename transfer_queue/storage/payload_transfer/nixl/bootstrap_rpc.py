@@ -121,9 +121,12 @@ class PayloadBootstrapServer:
             return result
         except Exception:
             # A wait timeout may race a successful import. Retain its result.
-            if future.done() and (future.cancelled() or future.exception() is not None
-                                  or not isinstance(future.result(), bytes)
-                                  or not 0 < len(future.result()) <= MAX_BOOTSTRAP_BYTES):
+            if future.done() and (
+                future.cancelled()
+                or future.exception() is not None
+                or not isinstance(future.result(), bytes)
+                or not 0 < len(future.result()) <= MAX_BOOTSTRAP_BYTES
+            ):
                 with self._lock:
                     if self._sessions.get(key) == (blob, future):
                         del self._sessions[key]

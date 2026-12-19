@@ -41,6 +41,7 @@ class Region:
     metadata: bytes | None = None
     generation: bytes = field(default_factory=lambda: uuid4().bytes)
     reader_peer: str | None = None
+    lease: tuple | None = None
 
 
 def agent_name(value):
@@ -163,9 +164,10 @@ class NixlNative:
                 self.regions[region.address] = region
                 self.free(region)
 
-    async def read(self, peer, offer, *, timeout):
+    async def read(self, peer, offer, *, timeout, lease=None):
         try:
             region, size = self._prepare_read(peer, offer)
+            region.lease = lease
         except Exception as exc:
             raise ReadStopped(str(exc)) from exc
         try:
@@ -201,8 +203,7 @@ class NixlNative:
         return region, size
 
     def busy(self, peer):
-        return any(r.reader_peer == peer or (r.source_key and r.source_key[0] == peer)
-                   for r in self.regions.values())
+        return any(r.reader_peer == peer or (r.source_key and r.source_key[0] == peer) for r in self.regions.values())
 
     async def _transfer(self, peer, address, region, size, timeout):
         try:
@@ -229,6 +230,7 @@ class NixlNative:
 
     def reap_reads(self):
         """A timed-out READ retains its destination until NIXL reports DONE."""
+        completed = []
         for address, region in list(self.pending_reads.items()):
             try:
                 state = self.agent.check_xfer_state(region.handle)
@@ -238,10 +240,13 @@ class NixlNative:
                     self.agent.release_xfer_handle(region.handle)
                     region.handle = None
                     self.free(region)
+                    if region.lease is not None:
+                        completed.append((region.reader_peer, *region.lease))
             except Exception:
                 # No safe proof of quiescence; close() retains this region.
                 pass
             del self.pending_reads[address]
+        return completed
 
     def close(self):
         if self.regions:
