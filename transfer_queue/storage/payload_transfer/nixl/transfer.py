@@ -20,7 +20,7 @@ import logging
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 import msgpack
@@ -49,6 +49,7 @@ from transfer_queue.utils.zmq_utils import ZMQServerInfo
 logger = logging.getLogger(__name__)
 
 _READY, _READY_ACK, _SMALL, _START, _CHUNK, _ACK, _HEARTBEAT, _ABORT, _LATE_DONE = range(9)
+_FAST_POLL_SECONDS = 0.002
 _TIMEOUT = 30
 _MAX_SESSIONS = 128
 _MAX_ASSEMBLY_BYTES = 32 * 1024 * 1024
@@ -108,6 +109,7 @@ class NixlPayloadTransfer(PayloadTransfer):
     async def _run_loop(self):
         self._loop = asyncio.get_running_loop()
         self._stop = asyncio.Event()
+        self._fast_until = 0.0
         self._native = self._native_factory()
         self._started.set_result(None)
         next_check = monotonic() + 5
@@ -131,7 +133,16 @@ class NixlPayloadTransfer(PayloadTransfer):
                 for raw_peer, messages in notifications.items():
                     for raw in messages:
                         self._receive_packet(agent_name(raw_peer), raw)
-                await asyncio.sleep(0.001)
+                # Linux asyncio rounds short timers up to a millisecond. Only
+                # this dedicated I/O thread takes a short nap between bursts.
+                if notifications:
+                    self._fast_until = monotonic() + _FAST_POLL_SECONDS
+                if monotonic() < self._fast_until:
+                    await asyncio.sleep(0)
+                    if not notifications:
+                        sleep(0.00005)
+                else:
+                    await asyncio.sleep(0.001)
         finally:
             tasks = list(self._tasks)
             for task in tasks:
@@ -259,6 +270,7 @@ class NixlPayloadTransfer(PayloadTransfer):
                 raise
 
     def _notify(self, session, message, kind, offset=0, size=0, payload=b""):
+        self._fast_until = monotonic() + _FAST_POLL_SECONDS
         self._native.agent.send_notif(session.peer, packet(session.id, message, kind, offset, size, payload))
 
     async def _send(self, session, body):

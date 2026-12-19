@@ -213,10 +213,13 @@ class NixlNative:
             region.handle = self.agent.initialize_xfer("READ", local, remote, peer, backends=_BACKENDS)
             state = self.agent.transfer(region.handle)
             deadline = monotonic() + timeout
+            polls = 0
             while state == "PROC":
                 if monotonic() >= deadline:
                     raise asyncio.TimeoutError("NIXL READ still in progress")
-                await asyncio.sleep(0.001)
+                # Let small READs complete within the notification burst.
+                await asyncio.sleep(0 if polls < 3 else 0.001)
+                polls += 1
                 state = self.agent.check_xfer_state(region.handle)
             if state != "DONE":
                 raise TransferError(f"NIXL READ entered {state}")
