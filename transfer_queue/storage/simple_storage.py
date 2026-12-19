@@ -40,7 +40,6 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import suppress
-from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -914,20 +913,6 @@ def _is_storage_unit_error(exc: Exception) -> bool:
     return not (isinstance(exc, StorageRejected) and exc.missing_key)
 
 
-def _snapshot_payload(value):
-    if isinstance(value, torch.Tensor):
-        return value.detach().clone()
-    if isinstance(value, np.ndarray) and not value.dtype.hasobject:
-        return value.copy()
-    if isinstance(value, dict):
-        return {key: _snapshot_payload(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_snapshot_payload(item) for item in value]
-    if type(value) is tuple:
-        return tuple(_snapshot_payload(item) for item in value)
-    return deepcopy(value)
-
-
 @ray.remote(num_cpus=1)
 class SimpleStorageUnit:
     """A storage unit that provides distributed data storage functionality.
@@ -1010,11 +995,7 @@ class SimpleStorageUnit:
         self.payload_peer_info = self.payload_transfer.listen(
             address=self.zmq_server_info,
             # The finalizer retains the transfer, so its handler must not retain this unit.
-            handle=partial(
-                type(self)._handle_payload,
-                weakref.proxy(self),
-                snapshot_get=self.payload_transfer.snapshot_get_for_parser,
-            ),
+            handle=partial(type(self)._handle_payload, weakref.proxy(self)),
         )
         self._start_process_put_get()
 
@@ -1208,9 +1189,7 @@ class SimpleStorageUnit:
             return self._perf_monitor.measure(op_type=op_type)
         return self._metrics.measure(op_type=op_type, count_error=_is_storage_unit_error)
 
-    def _handle_payload(
-        self, header: RequestHeader, data: dict[str, Any] | None, *, snapshot_get: bool = False
-    ) -> PayloadReply:
+    def _handle_payload(self, header: RequestHeader, data: dict[str, Any] | None) -> PayloadReply:
         """Apply storage semantics and observability; parsers run outside ``_storage_lock``."""
         operation = header.operation
         params = header.params
@@ -1224,10 +1203,6 @@ class SimpleStorageUnit:
                     fields = params["fields"]
                     with self._storage_lock:
                         result = self.storage_data.get_data(fields, indexes)
-                        # Plain GETs are copied into staging before the next
-                        # NIXL merge. Parsers still need isolated inputs.
-                        if snapshot_get and params.get("data_parser") is not None:
-                            result = _snapshot_payload(result)
                     if (parser := params.get("data_parser")) is not None:
                         result = _apply_data_parser(result, parser, params.get("parser_args"))
                     return PayloadReply(payload=result)

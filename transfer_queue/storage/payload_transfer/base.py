@@ -96,8 +96,6 @@ class PayloadTransfer(ABC):
 
     # ==================== Server-side (called by SimpleStorageUnit) ====================
 
-    snapshot_get_for_parser = False
-
     def handle_bootstrap(self, body: dict[str, Any]) -> bytes:
         """Exchange connection metadata on the unit's management worker, if supported."""
         raise ValueError("payload backend does not support bootstrap")

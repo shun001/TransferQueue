@@ -154,7 +154,7 @@ async def test_nixl_reuses_bootstrap_for_fragmented_control_and_storage_requests
             Operation.UPDATE,
             {
                 "global_indexes": [0],
-                "merge_fn": lambda old, new: old.add_(new),
+                "merge_fn": lambda old, new: old + new,
                 "merge_plan": {"x": {"held": [True], "dtype": torch.int64, "is_non_tensor": False}},
             },
         )
@@ -260,7 +260,7 @@ async def test_lost_notifications_do_not_repeat_update(monkeypatch):
             Operation.UPDATE,
             {
                 "global_indexes": [0],
-                "merge_fn": lambda a, b: a.add_(b),
+                "merge_fn": lambda a, b: a + b,
                 "merge_plan": {"x": {"held": [True], "dtype": torch.float32, "is_non_tensor": False}},
             },
         )
@@ -303,7 +303,8 @@ async def test_reconnect_beyond_session_budget(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cancel_after_publish_drains_private_staging_before_shutdown(monkeypatch):
+@pytest.mark.parametrize("direct", [False, True])
+async def test_cancel_after_publish_protects_source(monkeypatch, direct):
     from threading import Event
 
     from transfer_queue.storage.payload_transfer import TransferError
@@ -319,16 +320,29 @@ async def test_cancel_after_publish_drains_private_staging_before_shutdown(monke
             return await read(*args, **kwargs)
 
         monkeypatch.setattr(unit.payload_transfer._native, "read", delayed)
+        if direct:
+            offer = client._native.offer
+
+            def borrow(*args):
+                region, descriptor = offer(*args)
+                region.buffer = (memoryview(region.buffer),)
+                return region, descriptor
+
+            monkeypatch.setattr(client._native, "offer", borrow)
         x = torch.arange(8)
         put = RequestHeader(Operation.PUT, {"global_indexes": [0]})
         task = asyncio.create_task(client.request(peer, put, send={"x": [x]}))
         try:
             assert await asyncio.to_thread(started.wait, 5)
             task.cancel()
+            if direct:
+                await asyncio.sleep(0.01)
+                assert not task.done()
+                resume.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
             x.zero_()
-            assert len(client._leases) == 1
+            assert len(client._leases) == (0 if direct else 1)
         finally:
             resume.set()
         await asyncio.wait_for(asyncio.to_thread(client.shutdown), 5)
@@ -339,7 +353,7 @@ async def test_cancel_after_publish_drains_private_staging_before_shutdown(monke
 
 
 @pytest.mark.asyncio
-async def test_idle_worker_drops_snapshot(monkeypatch):
+async def test_idle_worker_drops_parser_output(monkeypatch):
     import weakref
 
     refs = []
@@ -354,7 +368,10 @@ async def test_idle_worker_drops_snapshot(monkeypatch):
 
         monkeypatch.setattr(unit.payload_transfer, "_handler", capture)
         await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.ones(8)]})
-        get = RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x"], "data_parser": lambda d, *_: d})
+        get = RequestHeader(
+            Operation.GET,
+            {"global_indexes": [0], "fields": ["x"], "data_parser": lambda d, *_: {"x": [d["x"][0].clone()]}},
+        )
         await client.request(peer, get)
         for _ in range(100):
             if refs[0]() is None:
@@ -387,7 +404,7 @@ def test_registration_pressure_evicts_idle_not_active(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_plain_get_stages_storage_once_and_parser_cannot_mutate_it(monkeypatch):
+async def test_plain_get_and_parser_borrow_stored_values(monkeypatch):
     async with running(monkeypatch) as (client, unit, peer, fabric):
         await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.arange(4)]})
         params = {"global_indexes": [0], "fields": ["x"]}
@@ -403,11 +420,12 @@ async def test_plain_get_stages_storage_once_and_parser_cannot_mutate_it(monkeyp
         plain = await client.request(peer, RequestHeader(Operation.GET, params))
 
         def parse(data, *_):
-            data["x"][0].zero_()
+            data["x"][0] = torch.zeros_like(data["x"][0])
             return data
 
+        await client.request(peer, RequestHeader(Operation.GET, dict(params, data_parser=lambda d, *_: d)))
         parsed = await client.request(peer, RequestHeader(Operation.GET, dict(params, data_parser=parse)))
-        assert inputs == [True, False]
+        assert inputs == [True, True, False]
         assert not parsed.payload["x"][0].any()
         plain.payload["x"][0].zero_()
         torch.testing.assert_close(stored, torch.arange(4))
@@ -425,7 +443,7 @@ async def test_parallel_gets_drain_before_update_and_later_reads(monkeypatch):
             Operation.UPDATE,
             dict(
                 params,
-                merge_fn=lambda a, b: a.add_(b),
+                merge_fn=lambda a, b: a + b,
                 merge_plan={"x": {"held": [True], "dtype": torch.float32, "is_non_tensor": False}},
             ),
         )
@@ -459,4 +477,60 @@ async def test_parallel_gets_drain_before_update_and_later_reads(monkeypatch):
         assert all(r.payload["x"][0].item() == 1 for r in await readers)
         await write
         assert (await last).payload["x"][0].item() == 2
+        assert not fabric[2]
+
+
+def test_direct_offer_shares_registration_and_falls_back_on_gaps():
+    class Agent:
+        def register_memory(self, descriptors, kind, *, backends):
+            return descriptors
+
+        def get_partial_agent_metadata(self, registration, *, backends):
+            return b"key"
+
+        def deregister_memory(self, registration, *, backends):
+            released.append(registration)
+
+    released = []
+    native = NixlNative.__new__(NixlNative)
+    native.agent = Agent()
+    native.regions, native.idle_sources, native.bytes = {}, {}, 0
+    x = torch.arange(24).reshape(3, 8)
+    rows = {"x": list(x)}
+    first, offer = native.offer("peer", rows)
+    assert first.direct and offer[:2] == (x.data_ptr(), x.nbytes)
+    second, other = native.offer("peer", {"x": [x]})
+    assert first is second and offer[3] == other[3]
+    assert native.bytes == x.nbytes
+    native.release_offer(first)
+    assert not released
+    native.release_offer(second)
+    assert len(released) == 1 and native.bytes == 0
+    packed, _ = native.offer("peer", {"x": [x[0], x[2]]})
+    assert not packed.direct
+    native.release_offer(packed)
+    native.close()
+
+
+@pytest.mark.asyncio
+async def test_small_rpc_control_packets(monkeypatch):
+    from transfer_queue.storage.payload_transfer.nixl import nixl_transfer as wire
+
+    async with running(monkeypatch) as (client, unit, peer, fabric):
+        sent = []
+        original = FakeNative.send_notif
+
+        def record(self, peer, raw):
+            kind = wire.parse_packet(raw)[2]
+            if kind not in (wire._READY, wire._READY_ACK, wire._HEARTBEAT):
+                sent.append(kind)
+            original(self, peer, raw)
+
+        monkeypatch.setattr(FakeNative, "send_notif", record)
+        await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [1]})
+        assert sent == [wire._SMALL, wire._SMALL, wire._ACK]
+        sent.clear()
+        get = RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x"]})
+        assert (await client.request(peer, get)).payload["x"] == [1]
+        assert sent == [wire._SMALL, wire._SMALL, wire._ACK, wire._RELEASE, wire._ACK]
         assert not fabric[2]

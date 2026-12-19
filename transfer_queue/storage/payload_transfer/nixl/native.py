@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from transfer_queue.storage.payload_transfer.errors import TransferError
 from transfer_queue.storage.payload_transfer.nixl.protocol import unpack_message
-from transfer_queue.utils.serial_utils import calc_packed_size, encode, pack_into
+from transfer_queue.utils.serial_utils import calc_packed_size, decode, encode, pack_into
 
 _BACKENDS = ["UCX"]
 # Keep memory and its agent alive if the binding cannot prove native quiescence.
@@ -33,7 +33,7 @@ _MAX_NATIVE_BYTES = 2 * 1024**3
 
 @dataclass
 class Region:
-    buffer: bytearray
+    buffer: bytearray | tuple[memoryview, ...]
     address: int
     registration: object
     handle: object = None
@@ -42,6 +42,15 @@ class Region:
     generation: bytes = field(default_factory=lambda: uuid4().bytes)
     reader_peer: str | None = None
     lease: tuple | None = None
+    users: int = 0
+
+    @property
+    def direct(self):
+        return isinstance(self.buffer, tuple)
+
+    @property
+    def size(self):
+        return sum(frame.nbytes for frame in self.buffer) if self.direct else len(self.buffer)
 
 
 def agent_name(value):
@@ -90,11 +99,12 @@ class NixlNative:
         self.connections.setdefault(name, metadata)
         return name
 
-    def _register(self, buffer):
-        size = len(buffer)
+    def _register(self, buffer, address=None, size=None):
+        if address is None:
+            size = len(buffer)
+            address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
         if self.bytes + size > _MAX_NATIVE_BYTES:
             raise TransferError("NIXL registered memory budget exhausted")
-        address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
         registration = self.agent.register_memory([(address, size, 0, "")], "DRAM", backends=_BACKENDS)
         region = Region(buffer, address, registration)
         self.regions[address] = region
@@ -106,7 +116,7 @@ class NixlNative:
             raise RuntimeError("cannot unregister memory held by an active READ")
         self.agent.deregister_memory(region.registration, backends=_BACKENDS)
         del self.regions[region.address]
-        self.bytes -= len(region.buffer)
+        self.bytes -= region.size
 
     def _reserve(self, size):
         if size > _MAX_NATIVE_BYTES:
@@ -124,8 +134,47 @@ class NixlNative:
             self.regions[region.address] = region
             self.free(region)
 
+    def _direct_offer(self, peer, frames):
+        # The codec exposes CPU tensor/array storage as byte views. Only
+        # export a gap-free span, retaining every owner until the last READ.
+        views = tuple(frames[1:])
+        if not views or len(views) > 128 or len(frames[0]) > 4096:
+            return None
+        size = 0
+        for view in views:
+            if not isinstance(view, memoryview) or not view.nbytes or view.readonly or not view.c_contiguous:
+                return None
+            start = ctypes.addressof(ctypes.c_char.from_buffer(view))
+            if not size:
+                address = start
+            elif start != address + size:
+                return None
+            size += view.nbytes
+
+        region = self.regions.get(address)
+        if region is not None:
+            if not region.direct or region.source_key != (peer, size):
+                return None
+        else:
+            if any(a < address + size and address < a + r.size for a, r in self.regions.items()):
+                return None
+            self._reserve(size)
+            region = self._register(views, address, size)
+            region.source_key = peer, size
+            try:
+                region.metadata = self.agent.get_partial_agent_metadata(region.registration, backends=_BACKENDS)
+            except Exception:
+                self.free(region)
+                raise
+        region.users += 1
+        layout = frames[0], [v.nbytes for v in views]
+        return region, (address, size, region.metadata, region.generation, layout)
+
     def offer(self, peer, data):
         frames = encode(data)
+        direct = self._direct_offer(peer, frames)
+        if direct is not None:
+            return direct
         size = calc_packed_size(frames)
         key = peer, size
         available = self.idle_sources.get(key)
@@ -151,6 +200,11 @@ class NixlNative:
         return region, (region.address, size, region.metadata, region.generation)
 
     def release_offer(self, region):
+        if region.direct:
+            region.users -= 1
+            if not region.users:
+                self.free(region)
+            return
         self.idle_sources.setdefault(region.source_key, []).append(region)
         del self.regions[region.address]
 
@@ -172,14 +226,30 @@ class NixlNative:
         except Exception as exc:
             raise ReadStopped(str(exc)) from exc
         try:
-            return await self._transfer(peer, offer[0], region, size, timeout)
+            await self._transfer(peer, offer[0], region, size, timeout)
+            if len(offer) == 4:
+                return unpack_message(region.buffer), size
+            header, lengths = offer[4]
+            if (
+                not 0 < len(lengths) <= 128
+                or any(type(n) is not int or n <= 0 for n in lengths)
+                or sum(lengths) != size
+            ):
+                raise TransferError("invalid NIXL direct frame layout")
+            frames = [header]
+            view = memoryview(region.buffer)
+            offset = 0
+            for length in lengths:
+                frames.append(view[offset : offset + length])
+                offset += length
+            return decode(frames), size
         except Exception as exc:
             if region.handle is None:
                 raise ReadStopped(str(exc)) from exc
             raise
 
     async def _prepare_read(self, peer, offer, timeout):
-        address, size, metadata, generation = offer
+        address, size, metadata, generation = offer[:4]
         if type(address) is not int or address <= 0 or type(size) is not int or size <= 0:
             raise TransferError("invalid NIXL READ offer")
         known = self.remote_sources.setdefault(peer, {})
@@ -228,7 +298,6 @@ class NixlNative:
                 raise TransferError(f"NIXL READ entered {state}")
             self.agent.release_xfer_handle(region.handle)
             region.handle = None
-            return unpack_message(region.buffer), size
         finally:
             if region.handle is None:
                 self.free(region)

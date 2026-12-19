@@ -111,8 +111,6 @@ class _PeerRequests:
 
 
 class NixlPayloadTransfer(PayloadTransfer):
-    snapshot_get_for_parser = True
-
     def __init__(self, *, owner_id, pool=None, native_factory=NixlNative):
         self.owner_id = owner_id
         self.pool = pool
@@ -146,7 +144,6 @@ class NixlPayloadTransfer(PayloadTransfer):
     async def _run_loop(self):
         self._loop = asyncio.get_running_loop()
         self._stop = asyncio.Event()
-        self._dispatch_lock = asyncio.Lock()
         self._fast_until = 0.0
         self._native = self._native_factory()
         self._started.set_result(None)
@@ -499,13 +496,12 @@ class NixlPayloadTransfer(PayloadTransfer):
             except ReadStopped as exc:
                 await self._send(session, ("read_stopped", str(exc)))
                 return
-        # The executor could start an in-place UPDATE as soon as the
-        # handler returns. Extend serialization through the GET copy only.
+        # As with ZMQ, parsers and merges replace values. The reply owns
+        # references to the old buffers even if another request replaces them.
         try:
-            async with self._dispatch_lock:
-                reply = await self._loop.run_in_executor(self._executor, self._handler, header, data)
-                if header.operation == Operation.GET:
-                    region, offer = self._native.offer(session.peer, reply.payload)
+            reply = await self._loop.run_in_executor(self._executor, self._handler, header, data)
+            if header.operation == Operation.GET:
+                region, offer = self._native.offer(session.peer, reply.payload)
         except StorageRejected as exc:
             await self._send(session, ("rejected", str(exc), exc.missing_key))
             return
@@ -533,21 +529,31 @@ class NixlPayloadTransfer(PayloadTransfer):
             raise ValueError("GET takes no send data and PUT/UPDATE require send data")
         staging_lock = Lock()
         cancelled = Event()
+        borrowed = Event()
         caller_loop = asyncio.get_running_loop()
-        future = self._submit(self._request(peer_info.address, header, send, staging_lock, cancelled, caller_loop))
+        future = self._submit(
+            self._request(peer_info.address, header, send, staging_lock, cancelled, borrowed, caller_loop)
+        )
         wrapped = asyncio.wrap_future(future)
         # Caller cancellation cannot revoke an exported buffer or cancel a shared handshake.
         wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         try:
             return await asyncio.shield(wrapped)
         except asyncio.CancelledError:
-            # Wait only for local staging to finish. No native call may read caller
-            # memory once cancellation returns to the caller.
+            # A direct READ may still reference caller storage after publication.
             with staging_lock:
                 cancelled.set()
+            if borrowed.is_set():
+                while not wrapped.done():
+                    try:
+                        await asyncio.shield(wrapped)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
             raise
 
-    async def _request(self, address, header, data, staging_lock, cancelled, caller_loop):
+    async def _request(self, address, header, data, staging_lock, cancelled, borrowed, caller_loop):
         requests = self._requests.setdefault(address.id, _PeerRequests())
         parallel = header.operation == Operation.GET and header.params.get("data_parser") is None
         async with requests.acquire(parallel) as slot:
@@ -565,6 +571,8 @@ class NixlPayloadTransfer(PayloadTransfer):
                 if self._closing.is_set():
                     raise TransferError("NIXL payload transfer is closing")
                 region, offer = self._native.offer(session.peer, data) if data is not None else (None, None)
+                if region is not None and region.direct:
+                    borrowed.set()
                 try:
                     session.request_id += 1
                     request_buffer = pack_message(
