@@ -26,7 +26,7 @@ import zmq.asyncio
 from omegaconf import OmegaConf
 
 from transfer_queue.storage.payload_transfer import PayloadPeerInfo, TransferError
-from transfer_queue.storage.payload_transfer.bootstrap_rpc import (
+from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import (
     PayloadBootstrapServer,
     exchange_payload_bootstrap,
 )
@@ -149,7 +149,7 @@ def test_shutdown_drains_owner_work_without_holding_admission_lock(monkeypatch):
         draining.set()
         return wait(futures)
 
-    monkeypatch.setattr("transfer_queue.storage.payload_transfer.bootstrap_rpc.wait", observe_drain)
+    monkeypatch.setattr("transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc.wait", observe_drain)
     with ThreadPoolExecutor(max_workers=1) as owner, ThreadPoolExecutor(max_workers=2) as callers:
 
         def import_metadata(blob):

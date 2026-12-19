@@ -25,10 +25,10 @@ import torch
 import zmq.asyncio
 
 from transfer_queue.storage.payload_transfer import Operation, PayloadReply, RequestHeader, StorageRejected
-from transfer_queue.storage.payload_transfer.bootstrap_rpc import PayloadBootstrapServer
+from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import PayloadBootstrapServer
 from transfer_queue.storage.payload_transfer.nixl import NixlPayloadTransfer
-from transfer_queue.storage.payload_transfer.nixl_native import NixlNative, Region
-from transfer_queue.storage.payload_transfer.nixl_protocol import pack_message, unpack_message
+from transfer_queue.storage.payload_transfer.nixl.native import NixlNative, Region
+from transfer_queue.storage.payload_transfer.nixl.protocol import pack_message, unpack_message
 from transfer_queue.storage.simple_storage import SimpleStorageUnit
 from transfer_queue.utils.zmq_utils import STORAGE_MANAGER_IDENTITY_PREFIX, ZMQSocketPool
 

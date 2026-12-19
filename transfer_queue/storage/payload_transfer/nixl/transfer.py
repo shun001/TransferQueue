@@ -31,10 +31,10 @@ from transfer_queue.storage.payload_transfer.base import (
     PayloadTransfer,
     RequestHeader,
 )
-from transfer_queue.storage.payload_transfer.bootstrap_rpc import exchange_payload_bootstrap
+from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import exchange_payload_bootstrap
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
-from transfer_queue.storage.payload_transfer.nixl_native import NixlNative, agent_name
-from transfer_queue.storage.payload_transfer.nixl_protocol import (
+from transfer_queue.storage.payload_transfer.nixl.native import NixlNative, agent_name
+from transfer_queue.storage.payload_transfer.nixl.protocol import (
     CHUNK_BYTES,
     MAX_CONTROL_BYTES,
     Assembly,

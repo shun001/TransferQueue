@@ -22,7 +22,7 @@ from time import monotonic
 from uuid import uuid4
 
 from transfer_queue.storage.payload_transfer.errors import TransferError
-from transfer_queue.storage.payload_transfer.nixl_protocol import unpack_message
+from transfer_queue.storage.payload_transfer.nixl.protocol import unpack_message
 from transfer_queue.utils.serial_utils import calc_packed_size, encode, pack_into
 
 _BACKENDS = ["UCX"]

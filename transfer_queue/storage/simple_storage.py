@@ -65,7 +65,7 @@ from transfer_queue.storage.payload_transfer import (
     ZmqPayloadTransfer,
     create_payload_transfer,
 )
-from transfer_queue.storage.payload_transfer.bootstrap_rpc import PayloadBootstrapServer
+from transfer_queue.storage.payload_transfer.nixl.bootstrap_rpc import PayloadBootstrapServer
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER as KEY_NOT_FOUND_MARKER
 from transfer_queue.utils import compact_pickle
 from transfer_queue.utils.affinity_utils import (
