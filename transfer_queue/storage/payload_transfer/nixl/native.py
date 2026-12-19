@@ -43,6 +43,7 @@ class Region:
     reader_peer: str | None = None
     lease: tuple | None = None
     users: int = 0
+    expires: float = 0
 
     @property
     def direct(self):
@@ -87,6 +88,7 @@ class NixlNative:
         self.regions = {}
         self.pending_reads = {}
         self.idle_sources = {}
+        self.idle_direct = {}
         self.remote_sources = {}
         self.connections = {}
         self.bytes = 0
@@ -124,6 +126,9 @@ class NixlNative:
         # Only acknowledged sources are evictable. The reader invalidates
         # obsolete remote keys before importing a replacement registration.
         while self.bytes + size > _MAX_NATIVE_BYTES:
+            if self.idle_direct:
+                self._drop_direct(next(iter(self.idle_direct)))
+                continue
             if not self.idle_sources:
                 raise TransferError("NIXL registered memory budget exhausted")
             key = next(iter(self.idle_sources))
@@ -133,6 +138,16 @@ class NixlNative:
                 del self.idle_sources[key]
             self.regions[region.address] = region
             self.free(region)
+
+    def _register_source(self, peer, buffer, address=None, size=None):
+        region = self._register(buffer, address, size)
+        region.source_key = peer, region.size
+        try:
+            region.metadata = self.agent.get_partial_agent_metadata(region.registration, backends=_BACKENDS)
+        except Exception:
+            self.free(region)
+            raise
+        return region
 
     def _direct_offer(self, peer, frames):
         # The codec exposes CPU tensor/array storage as byte views. Only
@@ -151,21 +166,25 @@ class NixlNative:
                 return None
             size += view.nbytes
 
+        cached = self.idle_direct.get(peer)
+        if cached is not None and (cached.address != address or cached.size != size):
+            self._drop_direct(peer)
+            cached = None
+        for owner, other in list(self.idle_direct.items()):
+            if owner != peer and other.address < address + size and address < other.address + other.size:
+                self._drop_direct(owner)
         region = self.regions.get(address)
         if region is not None:
             if not region.direct or region.source_key != (peer, size):
                 return None
+        elif cached is not None:
+            region = self.idle_direct.pop(peer)
+            self.regions[address] = region
         else:
             if any(a < address + size and address < a + r.size for a, r in self.regions.items()):
                 return None
             self._reserve(size)
-            region = self._register(views, address, size)
-            region.source_key = peer, size
-            try:
-                region.metadata = self.agent.get_partial_agent_metadata(region.registration, backends=_BACKENDS)
-            except Exception:
-                self.free(region)
-                raise
+            region = self._register_source(peer, views, address, size)
         region.users += 1
         layout = frames[0], [v.nbytes for v in views]
         return region, (address, size, region.metadata, region.generation, layout)
@@ -185,13 +204,7 @@ class NixlNative:
             self.regions[region.address] = region
         else:
             self._reserve(size)
-            region = self._register(bytearray(size))
-            region.source_key = key
-            try:
-                region.metadata = self.agent.get_partial_agent_metadata(region.registration, backends=_BACKENDS)
-            except Exception:
-                self.free(region)
-                raise
+            region = self._register_source(peer, bytearray(size))
         try:
             pack_into(region.buffer, frames)
         except Exception:
@@ -199,11 +212,23 @@ class NixlNative:
             raise
         return region, (region.address, size, region.metadata, region.generation)
 
+    def _drop_direct(self, peer):
+        region = self.idle_direct.pop(peer)
+        self.regions[region.address] = region
+        self.free(region)
+
     def release_offer(self, region):
         if region.direct:
             region.users -= 1
             if not region.users:
-                self.free(region)
+                # Keep just the most recent span per peer across bursts.
+                # Re-registering the same address forces a remote key reload.
+                peer = region.source_key[0]
+                if peer in self.idle_direct:
+                    self._drop_direct(peer)
+                del self.regions[region.address]
+                region.expires = monotonic() + 1
+                self.idle_direct[peer] = region
             return
         self.idle_sources.setdefault(region.source_key, []).append(region)
         del self.regions[region.address]
@@ -211,6 +236,8 @@ class NixlNative:
     def retire_peer(self, peer):
         if self.busy(peer):
             return
+        if peer in self.idle_direct:
+            self._drop_direct(peer)
         self.agent.remove_remote_agent(peer)
         self.remote_sources.pop(peer, None)
         self.connections.pop(peer, None)
@@ -306,6 +333,12 @@ class NixlNative:
 
     def reap_reads(self):
         """A timed-out READ retains its destination until NIXL reports DONE."""
+        now = monotonic()
+        while self.idle_direct:
+            peer = next(iter(self.idle_direct))
+            if self.idle_direct[peer].expires > now:
+                break
+            self._drop_direct(peer)
         completed = []
         for address, region in list(self.pending_reads.items()):
             try:
@@ -328,6 +361,8 @@ class NixlNative:
         if self.regions:
             _quarantined.append(self)
             raise TransferError(f"NIXL teardown retained {self.bytes} bytes pending process exit")
+        for peer in list(self.idle_direct):
+            self._drop_direct(peer)
         for available in self.idle_sources.values():
             for region in available:
                 self.regions[region.address] = region

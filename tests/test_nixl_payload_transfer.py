@@ -193,6 +193,7 @@ def test_timed_out_read_is_not_released_until_done():
             actions.append("deregister")
 
     native = NixlNative.__new__(NixlNative)
+    native.idle_direct = {}
     native.agent = Agent()
     region = Region(bytearray(16), 1, "registration", handle)
     native.regions = {1: region}
@@ -388,6 +389,7 @@ def test_registration_pressure_evicts_idle_not_active(monkeypatch):
             assert registration == "idle"
 
     native = NixlNative.__new__(NixlNative)
+    native.idle_direct = {}
     native.agent = Agent()
     active = Region(bytearray(4), 1, "active")
     idle = Region(bytearray(6), 2, "idle", source_key=("peer", 6))
@@ -493,6 +495,7 @@ def test_direct_offer_shares_registration_and_falls_back_on_gaps():
 
     released = []
     native = NixlNative.__new__(NixlNative)
+    native.idle_direct = {}
     native.agent = Agent()
     native.regions, native.idle_sources, native.bytes = {}, {}, 0
     x = torch.arange(24).reshape(3, 8)
@@ -505,7 +508,17 @@ def test_direct_offer_shares_registration_and_falls_back_on_gaps():
     native.release_offer(first)
     assert not released
     native.release_offer(second)
+    again, cached = native.offer("peer", rows)
+    assert again is first and cached[3] == offer[3]
+    native.release_offer(again)
+    again.expires = 0
+    native.pending_reads = {}
+    native.reap_reads()
     assert len(released) == 1 and native.bytes == 0
+    direct, _ = native.offer("peer", rows)
+    native.release_offer(direct)
+    native._reserve(2 * 1024**3)
+    assert not native.idle_direct and native.bytes == 0
     packed, _ = native.offer("peer", {"x": [x[0], x[2]]})
     assert not packed.direct
     native.release_offer(packed)
