@@ -1227,7 +1227,9 @@ class SimpleStorageUnit:
                     fields = params["fields"]
                     with self._storage_lock:
                         result = self.storage_data.get_data(fields, indexes)
-                        if snapshot_get:
+                        # Plain GETs are copied into staging before the next
+                        # NIXL merge. Parsers still need isolated inputs.
+                        if snapshot_get and params.get("data_parser") is not None:
                             result = _snapshot_payload(result)
                     if (parser := params.get("data_parser")) is not None:
                         result = _apply_data_parser(result, parser, params.get("parser_args"))

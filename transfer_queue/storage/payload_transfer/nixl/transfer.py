@@ -109,6 +109,7 @@ class NixlPayloadTransfer(PayloadTransfer):
     async def _run_loop(self):
         self._loop = asyncio.get_running_loop()
         self._stop = asyncio.Event()
+        self._dispatch_lock = asyncio.Lock()
         self._fast_until = 0.0
         self._native = self._native_factory()
         self._started.set_result(None)
@@ -442,19 +443,24 @@ class NixlPayloadTransfer(PayloadTransfer):
                 await self._send(session, ("read_stopped", str(exc)))
                 return
             await self._send(session, ("read_done",))
+        # The executor could start an in-place UPDATE as soon as the
+        # handler returns. Extend serialization through the GET copy only.
         try:
-            reply = await self._loop.run_in_executor(self._executor, self._handler, header, data)
+            async with self._dispatch_lock:
+                reply = await self._loop.run_in_executor(self._executor, self._handler, header, data)
+                if header.operation == Operation.GET:
+                    region, offer = self._native.offer(session.peer, reply.payload)
         except StorageRejected as exc:
             await self._send(session, ("rejected", str(exc), exc.missing_key))
             if tuple(await self._receive(session)) != ("result_ack",):
                 raise TransferError("expected NIXL rejection acknowledgement") from exc
             return
+        except Exception as exc:
+            if header.operation != Operation.GET:
+                raise
+            await self._send(session, ("offer_failed", str(exc)))
+            return
         if header.operation == Operation.GET:
-            try:
-                region, offer = self._native.offer(session.peer, reply.payload)
-            except Exception as exc:
-                await self._send(session, ("offer_failed", str(exc)))
-                return
             try:
                 buffer = pack_message((session.request_id, ("offer", reply.meta, offer)), MAX_CONTROL_BYTES)
             except Exception:

@@ -334,7 +334,8 @@ async def test_idle_worker_drops_snapshot(monkeypatch):
 
         monkeypatch.setattr(unit.payload_transfer, "_handler", capture)
         await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.ones(8)]})
-        await client.request(peer, RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x"]}))
+        get = RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x"], "data_parser": lambda d, *_: d})
+        await client.request(peer, get)
         for _ in range(100):
             if refs[0]() is None:
                 break
@@ -363,3 +364,30 @@ def test_registration_pressure_evicts_idle_not_active(monkeypatch):
     with pytest.raises(api.TransferError):
         native._reserve(7)
     assert native.regions == {1: active}
+
+
+@pytest.mark.asyncio
+async def test_plain_get_stages_storage_once_and_parser_cannot_mutate_it(monkeypatch):
+    async with running(monkeypatch) as (client, unit, peer, fabric):
+        await client.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"x": [torch.arange(4)]})
+        params = {"global_indexes": [0], "fields": ["x"]}
+        stored = unit.storage_data.field_data["x"][0]
+        inputs = []
+        original = unit.payload_transfer._native.offer
+
+        def observe(peer, data):
+            inputs.append(data["x"][0] is stored)
+            return original(peer, data)
+
+        monkeypatch.setattr(unit.payload_transfer._native, "offer", observe)
+        plain = await client.request(peer, RequestHeader(Operation.GET, params))
+
+        def parse(data, *_):
+            data["x"][0].zero_()
+            return data
+
+        parsed = await client.request(peer, RequestHeader(Operation.GET, dict(params, data_parser=parse)))
+        assert inputs == [True, False]
+        assert not parsed.payload["x"][0].any()
+        plain.payload["x"][0].zero_()
+        torch.testing.assert_close(stored, torch.arange(4))
