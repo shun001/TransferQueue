@@ -299,41 +299,45 @@ class NixlPayloadTransfer(PayloadTransfer):
     async def _serve(self, session):
         try:
             while not self._closing.is_set():
-                raw = await session.inbox.get()
-                command = unpack_message(raw)
+                command = unpack_message(await session.inbox.get())
                 if tuple(command) == ("close",):
                     await self._send(session, ("closed",))
                     self._retire(session)
                     return
-                operation, params, offer = command
-                header = RequestHeader(Operation(operation), params)
-                data = None
-                if header.operation != Operation.GET:
-                    data, _ = await self._native.read(session.peer, offer, timeout=_TIMEOUT)
-                    await self._send(session, ("read_done",))
-                try:
-                    reply = await self._loop.run_in_executor(self._executor, self._handler, header, data)
-                except StorageRejected as exc:
-                    await self._send(session, ("rejected", str(exc), exc.missing_key))
-                    if tuple(await self._receive(session)) != ("result_ack",):
-                        raise TransferError("expected NIXL rejection acknowledgement") from exc
-                    continue
-                if header.operation == Operation.GET:
-                    region, offer = self._native.offer(session.peer, reply.payload)
-                    await self._send(session, ("offer", reply.meta, offer))
-                    if tuple(await self._receive(session)) != ("release",):
-                        raise TransferError("expected NIXL GET release")
-                    self._native.release_offer(region)
-                    await self._send(session, ("released",))
-                else:
-                    await self._send(session, ("result", reply.meta))
-                    if tuple(await self._receive(session)) != ("result_ack",):
-                        raise TransferError("expected NIXL result acknowledgement")
+                await self._serve_one(session, command)
+                del command
         except asyncio.CancelledError:
             raise
         except Exception:
             session.failed = True
             logger.exception("NIXL storage session failed")
+
+    async def _serve_one(self, session, command):
+        # Do not retain snapshots and input buffers in an idle session worker.
+        operation, params, offer = command
+        header = RequestHeader(Operation(operation), params)
+        data = None
+        if header.operation != Operation.GET:
+            data, _ = await self._native.read(session.peer, offer, timeout=_TIMEOUT)
+            await self._send(session, ("read_done",))
+        try:
+            reply = await self._loop.run_in_executor(self._executor, self._handler, header, data)
+        except StorageRejected as exc:
+            await self._send(session, ("rejected", str(exc), exc.missing_key))
+            if tuple(await self._receive(session)) != ("result_ack",):
+                raise TransferError("expected NIXL rejection acknowledgement") from exc
+            return
+        if header.operation == Operation.GET:
+            region, offer = self._native.offer(session.peer, reply.payload)
+            await self._send(session, ("offer", reply.meta, offer))
+            if tuple(await self._receive(session)) != ("release",):
+                raise TransferError("expected NIXL GET release")
+            self._native.release_offer(region)
+            await self._send(session, ("released",))
+        else:
+            await self._send(session, ("result", reply.meta))
+            if tuple(await self._receive(session)) != ("result_ack",):
+                raise TransferError("expected NIXL result acknowledgement")
 
     async def request(self, peer_info, header, *, send=None):
         if self.pool is None or peer_info.backend != "nixl" or not isinstance(peer_info.address, ZMQServerInfo):
