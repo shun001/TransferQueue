@@ -114,23 +114,23 @@ class PayloadBootstrapServer:
                     raise ValueError("payload bootstrap session budget exhausted")
                 future = self._submit(blob)
                 self._sessions[key] = (blob, future)
-        try:
-            result = future.result(timeout=self._timeout)
-            if not isinstance(result, bytes) or not 0 < len(result) <= MAX_BOOTSTRAP_BYTES:
-                raise ValueError("invalid bootstrap response metadata")
-            return result
-        except Exception:
-            # A wait timeout may race a successful import. Retain its result.
-            if future.done() and (
-                future.cancelled()
-                or future.exception() is not None
-                or not isinstance(future.result(), bytes)
-                or not 0 < len(future.result()) <= MAX_BOOTSTRAP_BYTES
-            ):
-                with self._lock:
-                    if self._sessions.get(key) == (blob, future):
-                        del self._sessions[key]
-            raise
+        if previous is None:
+            # A late failure must also free admission after the waiter timed out.
+            future.add_done_callback(lambda done: self._forget_failure(key, done))
+        result = future.result(timeout=self._timeout)
+        if not isinstance(result, bytes) or not 0 < len(result) <= MAX_BOOTSTRAP_BYTES:
+            raise ValueError("invalid bootstrap response metadata")
+        return result
+
+    def _forget_failure(self, key, future):
+        if not future.cancelled() and future.exception() is None:
+            result = future.result()
+            if isinstance(result, bytes) and 0 < len(result) <= MAX_BOOTSTRAP_BYTES:
+                return
+        with self._lock:
+            entry = self._sessions.get(key)
+            if entry is not None and entry[1] is future:
+                del self._sessions[key]
 
     def retire(self, response: bytes):
         """The reply contains a unique session ID, unlike the reusable client blob."""

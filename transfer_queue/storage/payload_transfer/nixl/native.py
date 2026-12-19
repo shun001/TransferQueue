@@ -125,8 +125,7 @@ class NixlNative:
     def offer(self, peer, data):
         frames = encode(data)
         size = calc_packed_size(frames)
-        capacity = size
-        key = peer, capacity
+        key = peer, size
         available = self.idle_sources.get(key)
         if available:
             region = available.pop()
@@ -134,8 +133,8 @@ class NixlNative:
                 del self.idle_sources[key]
             self.regions[region.address] = region
         else:
-            self._reserve(capacity)
-            region = self._register(bytearray(capacity))
+            self._reserve(size)
+            region = self._register(bytearray(size))
             region.source_key = key
             try:
                 region.metadata = self.agent.get_partial_agent_metadata(region.registration, backends=_BACKENDS)
@@ -179,7 +178,7 @@ class NixlNative:
 
     def _prepare_read(self, peer, offer):
         address, size, metadata, generation = offer
-        if type(address) is not int or address <= 0 or type(size) is not int or not 0 < size <= _MAX_NATIVE_BYTES:
+        if type(address) is not int or address <= 0 or type(size) is not int or size <= 0:
             raise TransferError("invalid NIXL READ offer")
         self._reserve(size)
         known = self.remote_sources.setdefault(peer, {})

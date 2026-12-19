@@ -246,14 +246,17 @@ class NixlPayloadTransfer(PayloadTransfer):
         self._sessions[session.id] = session
         self._clients[address.id] = session
         for attempt in range(3):
-            self._notify(session, 0, _READY)
             try:
+                self._notify(session, 0, _READY)
                 await asyncio.wait_for(session.ready.wait(), timeout=2)
                 return session
             except asyncio.TimeoutError as exc:
                 if attempt == 2:
                     self._fail(session)
                     raise TransferTimeout("NIXL READY handshake timed out") from exc
+            except Exception:
+                self._fail(session)
+                raise
 
     def _notify(self, session, message, kind, offset=0, size=0, payload=b""):
         self._native.agent.send_notif(session.peer, packet(session.id, message, kind, offset, size, payload))
@@ -268,7 +271,13 @@ class NixlPayloadTransfer(PayloadTransfer):
         if size <= CHUNK_BYTES:
             await self._deliver(session, message, _SMALL, 0, size, bytes(buffer))
             return
-        await self._deliver(session, message, _START, 0, size, b"")
+        try:
+            await self._deliver(session, message, _START, 0, size, b"")
+        except Exception:
+            # START contains only the length. No descriptor has left this process.
+            if (session.peer, session.id, session.request_id) in self._leases:
+                self._unpublish(session)
+            raise
         for offset in range(0, size, CHUNK_BYTES):
             await self._deliver(session, message, _CHUNK, offset, size, bytes(buffer[offset : offset + CHUNK_BYTES]))
 
@@ -541,6 +550,8 @@ class NixlPayloadTransfer(PayloadTransfer):
                 raise TransferTimeout("NIXL payload request timed out") from exc
             except Exception as exc:
                 self._fail(session)
+                if header.operation == Operation.UPDATE:
+                    raise TransferError(f"NIXL UPDATE {session.request_id} outcome unknown: {exc}") from exc
                 raise TransferError(f"NIXL payload request {session.request_id} failed: {exc}") from exc
 
     async def _release_remote(self, session):
