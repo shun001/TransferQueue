@@ -237,7 +237,8 @@ class AsyncSimpleStorageManager(StorageManager):
     def _resolve_payload_peers(self, raw_peers: Any) -> dict[str, PayloadPeerInfo]:
         """Normalize peer discovery descriptors once during manager initialization."""
         if raw_peers is None:
-            return {su_id: PayloadPeerInfo("zmq", info) for su_id, info in self.storage_unit_infos.items()}
+            backend = self.config.get("payload_backend", "zmq")
+            return {su_id: PayloadPeerInfo(backend, info) for su_id, info in self.storage_unit_infos.items()}
         resolved: dict[str, PayloadPeerInfo] = {}
         for su_id, peer in raw_peers.items():
             if not isinstance(peer, PayloadPeerInfo):

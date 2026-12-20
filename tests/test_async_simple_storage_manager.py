@@ -29,9 +29,26 @@ from transfer_queue.controller import TransferQueueController
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage import AsyncSimpleStorageManager
 from transfer_queue.storage.managers.simple_storage_manager import _parser_arg_identity
+from transfer_queue.storage.payload_transfer import PayloadPeerInfo
 from transfer_queue.storage.simple_storage import SimpleStorageUnit
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
+
+
+@pytest.mark.parametrize("settings, expected", [({}, "zmq"), ({"payload_backend": "nixl"}, "nixl")])
+def test_manual_manager_uses_configured_backend_for_missing_peers(settings, expected):
+    """Manual initialization can supply only the unit's management endpoint."""
+    controller = ZMQServerInfo(Role.CONTROLLER, "controller", "127.0.0.1", {"handshake_socket": 12346})
+    unit = ZMQServerInfo(Role.STORAGE, "unit", "127.0.0.1", {"put_get_socket": 12345})
+    with (
+        patch.object(AsyncSimpleStorageManager, "_connect_to_controller"),
+        patch("transfer_queue.storage.payload_transfer.nixl.NixlPayloadTransfer"),
+    ):
+        manager = AsyncSimpleStorageManager(controller, {"zmq_info": unit, **settings})
+        try:
+            assert manager._payload_peers == {unit.id: PayloadPeerInfo(expected, unit)}
+        finally:
+            manager.close()
 
 
 @contextmanager
