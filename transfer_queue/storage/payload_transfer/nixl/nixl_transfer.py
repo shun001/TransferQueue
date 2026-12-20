@@ -63,6 +63,8 @@ _RELEASED = _DELIVERED - 1
 
 @dataclass
 class Session:
+    """Track a peer session's request sequence, notifications and pending replies."""
+
     peer: str
     id: bytes
     ready: asyncio.Event = field(default_factory=asyncio.Event)
@@ -111,6 +113,8 @@ class _PeerRequests:
 
 
 class NixlPayloadTransfer(PayloadTransfer):
+    """Exchange SimpleStorage payloads through NIXL notifications and receiver-initiated READs."""
+
     def __init__(self, *, owner_id, pool=None, native_factory=NixlNative):
         self.owner_id = owner_id
         self.pool = pool
@@ -225,12 +229,14 @@ class NixlPayloadTransfer(PayloadTransfer):
             self._tasks.discard(task)
 
     def listen(self, *, handle, address=None):
+        """Start the unit's serialized storage handler and bootstrap service."""
         self._handler = handle
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tq-nixl-storage")
         self._bootstrap = PayloadBootstrapServer(self._submit_bootstrap)
         return PayloadPeerInfo("nixl", address)
 
     def handle_bootstrap(self, body):
+        """Exchange peer metadata through the unit's management endpoint."""
         if self._bootstrap is None:
             raise ValueError("NIXL payload listener is not initialized")
         return self._bootstrap.exchange(body)
@@ -523,6 +529,7 @@ class NixlPayloadTransfer(PayloadTransfer):
             await self._send(session, ("result", reply.meta))
 
     async def request(self, peer_info, header, *, send=None):
+        """Submit a storage request while keeping exported buffers alive across caller cancellation."""
         if self.pool is None or peer_info.backend != "nixl" or not isinstance(peer_info.address, ZMQServerInfo):
             raise TransferError("invalid NIXL payload peer")
         if (header.operation == Operation.GET) != (send is None):
@@ -675,6 +682,7 @@ class NixlPayloadTransfer(PayloadTransfer):
         self._stop.set()
 
     def shutdown(self):
+        """Stop accepting handshakes and drain the I/O loop before releasing resources."""
         # Handshakes submit work under _admission and need the I/O loop to finish.
         if self._bootstrap is not None:
             self._bootstrap.shutdown()

@@ -45,6 +45,7 @@ __all__ = [
 
 
 def create_payload_transfer(config, *, owner_id, pool=None):
+    """Create the configured transport, importing NIXL only when selected."""
     backend = config.get("payload_backend", "zmq")
     if backend == "zmq":
         return ZmqPayloadTransfer(owner_id=owner_id, pool=pool)

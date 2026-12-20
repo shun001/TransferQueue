@@ -1353,7 +1353,7 @@ class SimpleStorageUnit:
             body = {"blob": self.payload_transfer.handle_bootstrap(request.body)}
             response_type = ZMQRequestType.PAYLOAD_BOOTSTRAP_RESPONSE
         except Exception as exc:
-            body = {"message": str(exc), "transient": isinstance(exc, (TimeoutError, FutureTimeoutError))}
+            body = {"message": str(exc), "transient": isinstance(exc, TimeoutError | FutureTimeoutError)}
             response_type = ZMQRequestType.PAYLOAD_BOOTSTRAP_ERROR
         return ZMQMessage.create(request_type=response_type, sender_id=self.storage_unit_id, body=body)
 

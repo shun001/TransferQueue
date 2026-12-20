@@ -94,9 +94,10 @@ class PayloadBootstrapServer:
         self._max_sessions = max_sessions
         self._lock = Lock()
         self._closed = False
-        self._sessions = {}
+        self._sessions: dict[tuple[str, str], tuple[bytes, Future]] = {}
 
     def exchange(self, body):
+        """Share one handshake result across retries with the same identity and metadata."""
         _validate(body)
         key = (body["generation"], body["handshake_id"])
         blob = body["blob"]

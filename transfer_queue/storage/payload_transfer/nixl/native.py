@@ -27,12 +27,14 @@ from transfer_queue.utils.serial_utils import calc_packed_size, encode, pack_int
 
 _BACKENDS = ["UCX"]
 # Keep memory and its agent alive if the binding cannot prove native quiescence.
-_quarantined = []
+_quarantined: list["NixlNative"] = []
 _MAX_NATIVE_BYTES = 2 * 1024**3
 
 
 @dataclass
 class Region:
+    """Track a registered buffer and the transfer that owns it."""
+
     buffer: bytearray
     address: int
     registration: object
@@ -45,6 +47,7 @@ class Region:
 
 
 def agent_name(value):
+    """Normalize agent names returned as bytes or strings by NIXL."""
     return value.decode() if isinstance(value, bytes) else value
 
 
@@ -53,6 +56,8 @@ class ReadStopped(TransferError):
 
 
 class NixlNative:
+    """Manage UCX connections, registered regions and READ completion on the NIXL I/O loop."""
+
     def __init__(self):
         try:
             from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
@@ -83,9 +88,11 @@ class NixlNative:
         self.bytes = 0
 
     def connection_metadata(self):
+        """Return local metadata captured before any payloads were registered."""
         return self._connection_metadata
 
     def load(self, metadata):
+        """Import the remote agent metadata and return its name."""
         name = agent_name(self.agent.add_remote_agent(metadata))
         self.connections.setdefault(name, metadata)
         return name
@@ -102,6 +109,7 @@ class NixlNative:
         return region
 
     def free(self, region):
+        """Deregister a region after its READ handle has been released."""
         if region.handle is not None:
             raise RuntimeError("cannot unregister memory held by an active READ")
         self.agent.deregister_memory(region.registration, backends=_BACKENDS)
@@ -125,6 +133,7 @@ class NixlNative:
             self.free(region)
 
     def offer(self, peer, data):
+        """Pack data into a registered source buffer and describe it for a peer READ."""
         frames = encode(data)
         size = calc_packed_size(frames)
         key = peer, size
@@ -151,10 +160,12 @@ class NixlNative:
         return region, (region.address, size, region.metadata, region.generation)
 
     def release_offer(self, region):
+        """Return a released source buffer to the per-peer registration cache."""
         self.idle_sources.setdefault(region.source_key, []).append(region)
         del self.regions[region.address]
 
     def retire_peer(self, peer):
+        """Drop a peer and its idle registrations once all active regions are released."""
         if self.busy(peer):
             return
         self.agent.remove_remote_agent(peer)
@@ -166,6 +177,7 @@ class NixlNative:
                 self.free(region)
 
     async def read(self, peer, offer, *, timeout, lease=None):
+        """Pull an offered payload into a fresh local buffer and track its lease."""
         try:
             region, size = await self._prepare_read(peer, offer, timeout)
             region.lease = lease
@@ -207,6 +219,7 @@ class NixlNative:
         return region, size
 
     def busy(self, peer):
+        """Check whether active source or destination regions still reference the peer."""
         return any(r.reader_peer == peer or (r.source_key and r.source_key[0] == peer) for r in self.regions.values())
 
     async def _transfer(self, peer, address, region, size, timeout):
@@ -256,6 +269,7 @@ class NixlNative:
         return completed
 
     def close(self):
+        """Release resources or quarantine buffers whose transfers may still be active."""
         if self.regions:
             _quarantined.append(self)
             raise TransferError(f"NIXL teardown retained {self.bytes} bytes pending process exit")

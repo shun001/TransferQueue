@@ -27,6 +27,7 @@ _HEADER = Struct("!16sQBII")
 
 
 def pack_message(value, limit):
+    """Encode a message into a contiguous buffer within the given byte limit."""
     frames = encode(value)
     size = calc_packed_size(frames)
     if not 0 < size <= limit:
@@ -37,14 +38,17 @@ def pack_message(value, limit):
 
 
 def unpack_message(buffer):
+    """Decode the frames in a packed message buffer."""
     return decode(unpack_from(buffer))
 
 
 def packet(session, message, kind, offset=0, size=0, payload=b""):
+    """Build a NIXL notification from a fixed header and optional fragment."""
     return _HEADER.pack(session, message, kind, offset, size) + payload
 
 
 def parse_packet(raw):
+    """Validate the notification length and split the header fields from the payload."""
     if not _HEADER.size <= len(raw) <= _HEADER.size + CHUNK_BYTES:
         raise ValueError("invalid NIXL notification size")
     return (*_HEADER.unpack_from(raw), raw[_HEADER.size :])
@@ -52,6 +56,8 @@ def parse_packet(raw):
 
 @dataclass
 class Assembly:
+    """Collect control message fragments by offset, tolerating retries and out-of-order delivery."""
+
     size: int
     buffer: bytearray = field(init=False)
     offsets: set[int] = field(default_factory=set)
@@ -63,6 +69,7 @@ class Assembly:
         self.buffer = bytearray(self.size)
 
     def add(self, offset, payload):
+        """Validate and store a fragment once, returning whether the message is complete."""
         if not 0 <= offset < self.size or offset % CHUNK_BYTES:
             raise ValueError("invalid NIXL fragment offset")
         if len(payload) != min(CHUNK_BYTES, self.size - offset):
